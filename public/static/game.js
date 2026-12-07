@@ -1,0 +1,1132 @@
+import * as THREE from 'three';
+// Resolved through the import map in the page <head> (see src/renderer.tsx)
+
+/* ======================================================================
+   First-person hockey
+   Part 1: Practice rink (skating cones, stickhandling, passing, shooting)
+   Part 2: Game vs ST. BONAVENTURE (3 periods)
+   ====================================================================== */
+
+/* ---------------- Constants ---------------- */
+const RINK = { hx: 30.5, hz: 13, goalX: 28.5, mouth: 1.1 };
+const WALL_Z = 12.75;        // puck boards
+const PLAYER_X = 27.6;       // skaters stay in front of the net
+const PLAYER_Z = 12.6;
+const EYE_HEIGHT = 1.6;
+const ICE_FRICTION = 0.45;   // puck slide decay (higher = stops sooner)
+const SKATE_SPEED = 9;
+const SKATE_ACCEL = 9;       // how fast the human changes velocity while skating
+const GLIDE_DECEL = 1.2;     // how fast the human coasts with no input
+const GOALIE_X = 27.2;
+const PERIOD_LENGTH = 120;
+const PERIOD_COUNT = 3;
+const PRACTICE_START = { x: -10, z: 0 };
+const PARTNER_SPOT = { x: 12, z: -4 };
+const CONES = [[-16, -7], [-16, 7], [-6, 7], [-6, -7], [4, -7], [4, 7]];
+const TEAMS = {
+  home: { name: 'HOME', jersey: 0x1d4ed8, trim: 0xf5c400, pants: 0x1e293b, attack: 1 },
+  away: { name: 'ST. BONAVENTURE', jersey: 0x6b3a1e, trim: 0xffffff, pants: 0x3f2a1a, attack: -1 },
+};
+// Formation spots: [forward offset toward attacking net, z]
+const SPOTS = { C: [-0.6, 0], W1: [3.5, 6], W2: [3.5, -6], D1: [-9, 4.5], D2: [-9, -4.5] };
+
+/* ---------------- Helpers ---------------- */
+const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+const rand = (lo, hi) => lo + Math.random() * (hi - lo);
+const dirOf = (h) => ({ x: Math.cos(h), z: Math.sin(h) });
+// Convert a heading (radians, world x/z plane) into a Three.js yaw.
+// Three.js models and cameras face -Z by default.
+const faceRot = (h) => -h - Math.PI / 2;
+const dist = (a, b) => Math.hypot(a.x - b.x, a.z - b.z);
+const $ = (id) => document.getElementById(id);
+const formatClock = (t) => {
+  const s = Math.max(0, Math.ceil(t));
+  return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
+};
+
+/* ---------------- State ---------------- */
+let renderer, scene, camera, fpStick;
+let pitch = 0;
+let me = null;          // human-controlled skater
+let partner = null;     // practice passing partner
+const skaters = [];     // every skater, including the human
+const goalies = [];
+const cones = [];
+const puck = { x: 0, z: 0, vx: 0, vz: 0, carrier: null, passer: null, mesh: null };
+const keys = { w: false, a: false, s: false, d: false, shift: false };
+let charging = false;
+let charge = 0;
+let running = false;
+let paused = true;
+let modalOpen = false;
+let bannerT = 0;
+let last = performance.now();
+
+const game = {
+  mode: 'none',          // 'practice' | 'game'
+  phase: 'idle',         // 'play' | 'faceoff' | 'goal' | 'intermission' | 'over'
+  phaseT: 0,
+  period: 1,
+  clock: PERIOD_LENGTH,
+  score: { home: 0, away: 0 },
+  coneIdx: 0,
+  stickT: 0,
+  passes: 0,
+  goals: 0,
+  practiceDone: false,
+};
+
+/* ---------------- Materials & meshes ---------------- */
+const M = (color, extra = {}) =>
+  new THREE.MeshStandardMaterial({ color, roughness: 0.6, metalness: 0.05, ...extra });
+const mk = (geo, mat) => {
+  const m = new THREE.Mesh(geo, mat);
+  m.castShadow = true;
+  m.receiveShadow = true;
+  return m;
+};
+function addBox(w, h, d, color, x, y, z) {
+  const m = mk(new THREE.BoxGeometry(w, h, d), M(color));
+  m.position.set(x, y, z);
+  scene.add(m);
+  return m;
+}
+function flat(geo, color, x, z) {
+  const m = new THREE.Mesh(geo, new THREE.MeshBasicMaterial({ color }));
+  m.rotation.x = -Math.PI / 2;
+  m.position.set(x, 0.012, z);
+  scene.add(m);
+  return m;
+}
+const stripe = (w, d, color, x, z) => flat(new THREE.PlaneGeometry(w, d), color, x, z);
+const ring = (r, color, x, z, thick) =>
+  flat(new THREE.RingGeometry(r - thick, r, 48), color, x, z);
+const dot = (r, color, x, z) => flat(new THREE.CircleGeometry(r, 24), color, x, z);
+
+/* ---------------- Scene setup ---------------- */
+function initThree() {
+  const root = $('game-root');
+  renderer = new THREE.WebGLRenderer({ antialias: true });
+  renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+  renderer.setSize(window.innerWidth, window.innerHeight);
+  renderer.shadowMap.enabled = true;
+  renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+  root.prepend(renderer.domElement);
+
+  scene = new THREE.Scene();
+  scene.background = new THREE.Color(0x0b1322);
+  scene.fog = new THREE.Fog(0x0b1322, 70, 150);
+
+  camera = new THREE.PerspectiveCamera(75, window.innerWidth / window.innerHeight, 0.05, 300);
+  camera.rotation.order = 'YXZ';
+  scene.add(camera);
+
+  scene.add(new THREE.HemisphereLight(0xdfe9ff, 0x222833, 0.9));
+  const sun = new THREE.DirectionalLight(0xffffff, 0.8);
+  sun.position.set(-12, 30, 8);
+  sun.castShadow = true;
+  sun.shadow.mapSize.set(2048, 2048);
+  Object.assign(sun.shadow.camera, { left: -40, right: 40, top: 25, bottom: -25, near: 1, far: 90 });
+  scene.add(sun);
+  for (const x of [-15, 0, 15]) {
+    const l = new THREE.PointLight(0xfff4e0, 0.6, 70);
+    l.position.set(x, 14, 0);
+    scene.add(l);
+  }
+
+  // Stick held in the first-person view
+  fpStick = new THREE.Group();
+  const shaft = mk(new THREE.BoxGeometry(0.04, 0.04, 1.3), M(0x6b4f2a));
+  shaft.position.set(0, 0, -0.6);
+  const blade = mk(new THREE.BoxGeometry(0.06, 0.25, 0.35), M(0x111111));
+  blade.position.set(0, -0.12, -1.25);
+  const glove = mk(new THREE.BoxGeometry(0.16, 0.16, 0.18), M(0xf5c400));
+  glove.position.set(0, 0, -0.1);
+  fpStick.add(shaft, blade, glove);
+  fpStick.position.set(0.28, -0.36, -0.45);
+  fpStick.rotation.set(-0.2, -0.05, 0.1);
+  camera.add(fpStick);
+}
+
+function buildRink() {
+  addBox(160, 0.2, 100, 0x0f1624, 0, -0.12, 0); // floor under everything
+
+  const ice = new THREE.Mesh(
+    new THREE.PlaneGeometry(RINK.hx * 2, RINK.hz * 2),
+    M(0xe6f3fb, { roughness: 0.18 })
+  );
+  ice.rotation.x = -Math.PI / 2;
+  ice.receiveShadow = true;
+  scene.add(ice);
+
+  // Lines and markings
+  stripe(0.4, RINK.hz * 2, 0xc8102e, 0, 0);
+  stripe(0.3, RINK.hz * 2, 0x1d4ed8, -10, 0);
+  stripe(0.3, RINK.hz * 2, 0x1d4ed8, 10, 0);
+  stripe(0.12, RINK.hz * 2, 0xc8102e, -RINK.goalX, 0);
+  stripe(0.12, RINK.hz * 2, 0xc8102e, RINK.goalX, 0);
+  ring(4.5, 0x1d4ed8, 0, 0, 0.1);
+  dot(0.25, 0xc8102e, 0, 0);
+  for (const sx of [-1, 1]) {
+    for (const sz of [-1, 1]) {
+      ring(0.9, 0xc8102e, sx * 20, sz * 6.5, 0.08);
+      dot(0.2, 0xc8102e, sx * 20, sz * 6.5);
+    }
+  }
+
+  // Boards with red rail
+  const BH = 1.15;
+  const bc = 0xe5e7eb;
+  addBox(RINK.hx * 2 + 0.6, BH, 0.3, bc, 0, BH / 2, RINK.hz + 0.15);
+  addBox(RINK.hx * 2 + 0.6, BH, 0.3, bc, 0, BH / 2, -(RINK.hz + 0.15));
+  addBox(0.3, BH, RINK.hz * 2 + 0.6, bc, RINK.hx + 0.15, BH / 2, 0);
+  addBox(0.3, BH, RINK.hz * 2 + 0.6, bc, -(RINK.hx + 0.15), BH / 2, 0);
+  addBox(RINK.hx * 2 + 0.6, 0.1, 0.34, 0xc8102e, 0, BH + 0.05, RINK.hz + 0.15);
+  addBox(RINK.hx * 2 + 0.6, 0.1, 0.34, 0xc8102e, 0, BH + 0.05, -(RINK.hz + 0.15));
+  addBox(0.34, 0.1, RINK.hz * 2 + 0.6, 0xc8102e, RINK.hx + 0.15, BH + 0.05, 0);
+  addBox(0.34, 0.1, RINK.hz * 2 + 0.6, 0xc8102e, -(RINK.hx + 0.15), BH + 0.05, 0);
+
+  // Glass above the boards
+  const glassMat = new THREE.MeshStandardMaterial({
+    color: 0xbfe6ff, transparent: true, opacity: 0.14, roughness: 0.05,
+    side: THREE.DoubleSide, depthWrite: false,
+  });
+  const glass = (w, x, z, rotY) => {
+    const m = new THREE.Mesh(new THREE.PlaneGeometry(w, 1.0), glassMat);
+    m.position.set(x, BH + 0.5, z);
+    m.rotation.y = rotY;
+    scene.add(m);
+  };
+  glass(RINK.hx * 2, 0, RINK.hz + 0.32, 0);
+  glass(RINK.hx * 2, 0, -(RINK.hz + 0.32), 0);
+  glass(RINK.hz * 2, RINK.hx + 0.32, 0, Math.PI / 2);
+  glass(RINK.hz * 2, -(RINK.hx + 0.32), 0, Math.PI / 2);
+
+  buildGoal(1);
+  buildGoal(-1);
+}
+
+function buildGoal(sx) {
+  const x = sx * RINK.goalX;
+  const red = M(0xc8102e, { metalness: 0.3 });
+  for (const z of [-RINK.mouth, RINK.mouth]) {
+    const post = mk(new THREE.CylinderGeometry(0.035, 0.035, 1.2, 10), red);
+    post.position.set(x, 0.6, z);
+    scene.add(post);
+  }
+  const bar = mk(new THREE.CylinderGeometry(0.035, 0.035, RINK.mouth * 2, 10), red);
+  bar.rotation.x = Math.PI / 2;
+  bar.position.set(x, 1.2, 0);
+  scene.add(bar);
+  const net = new THREE.Mesh(
+    new THREE.BoxGeometry(1.1, 1.2, RINK.mouth * 2, 6, 4, 8),
+    new THREE.MeshBasicMaterial({ color: 0xffffff, wireframe: true, transparent: true, opacity: 0.45 })
+  );
+  net.position.set(x + sx * 0.55, 0.6, 0);
+  scene.add(net);
+}
+
+function buildStands() {
+  const palette = [0x334155, 0x1e3a8a, 0x7f1d1d, 0x475569, 0x854d0e];
+  for (let row = 0; row < 4; row++) {
+    const h = 0.8 + row * 0.9;
+    const zOff = RINK.hz + 3 + row * 1.8;
+    const xOff = RINK.hx + 3 + row * 1.8;
+    const c = palette[row % palette.length];
+    addBox(110, h, 1.6, c, 0, h / 2, zOff);
+    addBox(110, h, 1.6, c, 0, h / 2, -zOff);
+    addBox(1.6, h, 40, c, xOff, h / 2, 0);
+    addBox(1.6, h, 40, c, -xOff, h / 2, 0);
+  }
+}
+
+function buildCones() {
+  for (const [x, z] of CONES) {
+    const group = new THREE.Group();
+    const mat = M(0xff7a1a);
+    const cone = mk(new THREE.ConeGeometry(0.18, 0.5, 12), mat);
+    cone.position.y = 0.25;
+    const base = mk(new THREE.BoxGeometry(0.42, 0.04, 0.42), M(0x111111));
+    base.position.y = 0.02;
+    group.add(cone, base);
+    group.position.set(x, 0, z);
+    scene.add(group);
+    cones.push({ group, mat });
+  }
+}
+
+function updateConeColors() {
+  cones.forEach((c, i) => {
+    const color = i < game.coneIdx ? 0x22c55e : i === game.coneIdx ? 0xfacc15 : 0xff7a1a;
+    c.mat.color.setHex(color);
+  });
+}
+
+function buildSkaterMesh(team, isGoalie) {
+  const t = TEAMS[team];
+  const jersey = M(t.jersey);
+  const trim = M(t.trim);
+  const pants = M(t.pants);
+  const skin = M(0xf1c7a0);
+  const dark = M(0x111827);
+  const g = new THREE.Group();
+
+  const legs = new THREE.Group();
+  const legMat = isGoalie ? trim : pants;
+  for (const sx of [-0.13, 0.13]) {
+    const leg = mk(new THREE.BoxGeometry(isGoalie ? 0.3 : 0.2, 0.85, isGoalie ? 0.42 : 0.24), legMat);
+    leg.position.set(sx, 0.43, 0);
+    legs.add(leg);
+  }
+  g.add(legs);
+
+  const torso = mk(new THREE.BoxGeometry(isGoalie ? 0.62 : 0.5, 0.62, 0.32), jersey);
+  torso.position.y = 1.12;
+  const belt = mk(new THREE.BoxGeometry(isGoalie ? 0.64 : 0.52, 0.07, 0.33), trim);
+  belt.position.y = 0.86;
+  g.add(torso, belt);
+
+  for (const sx of [-0.34, 0.34]) {
+    const arm = mk(new THREE.BoxGeometry(0.15, 0.6, 0.15), jersey);
+    arm.position.set(sx, 1.1, 0);
+    g.add(arm);
+  }
+
+  const head = mk(new THREE.SphereGeometry(0.14, 16, 12), skin);
+  head.position.y = 1.62;
+  const helmet = mk(new THREE.SphereGeometry(0.165, 16, 12), jersey);
+  helmet.position.y = 1.67;
+  g.add(head, helmet);
+
+  if (!isGoalie) {
+    const shaft = mk(new THREE.BoxGeometry(0.035, 0.035, 1.3), dark);
+    shaft.position.set(0.25, 0.5, -0.75);
+    const blade = mk(new THREE.BoxGeometry(0.05, 0.22, 0.3), dark);
+    blade.position.set(0.25, 0.12, -1.3);
+    g.add(shaft, blade);
+  }
+
+  g.userData = { legs };
+  return g;
+}
+
+function buildPuck() {
+  puck.mesh = mk(new THREE.CylinderGeometry(0.2, 0.2, 0.05, 20), M(0x0a0a0a, { roughness: 0.3 }));
+  puck.mesh.visible = false;
+  scene.add(puck.mesh);
+}
+
+/* ---------------- Entities ---------------- */
+function makeEntity(team, role, opts = {}) {
+  const s = {
+    team,
+    role,
+    human: !!opts.human,
+    isGoalie: !!opts.goalie,
+    practicePartner: !!opts.partner,
+    x: 0, z: 0, vx: 0, vz: 0, h: 0,
+    cool: 0,          // seconds before this skater can take the puck again
+    pokeCd: 0,
+    carryT: 0,
+    decideT: 2,
+    stride: 0,
+    saveP: opts.saveP ?? 0.7,
+    mesh: buildSkaterMesh(team, !!opts.goalie),
+  };
+  s.mesh.visible = !s.human; // the human sees through their own eyes
+  scene.add(s.mesh);
+  placeAtSpot(s);
+  return s;
+}
+
+function placeAtSpot(s) {
+  const att = TEAMS[s.team].attack;
+  if (s.practicePartner) {
+    s.x = PARTNER_SPOT.x;
+    s.z = PARTNER_SPOT.z;
+  } else if (s.isGoalie) {
+    s.x = -att * GOALIE_X;
+    s.z = 0;
+  } else {
+    const [fx, fz] = SPOTS[s.role];
+    s.x = att * fx;
+    s.z = fz;
+  }
+  s.h = att > 0 ? 0 : Math.PI;
+  s.vx = 0;
+  s.vz = 0;
+  s.carryT = 0;
+  s.cool = 0;
+}
+
+function buildRoster(mode) {
+  for (const s of [...skaters, ...goalies]) scene.remove(s.mesh);
+  skaters.length = 0;
+  goalies.length = 0;
+
+  me = makeEntity('home', 'C', { human: true });
+  skaters.push(me);
+
+  if (mode === 'practice') {
+    partner = makeEntity('home', 'W1', { partner: true });
+    skaters.push(partner);
+    goalies.push(makeEntity('away', 'G', { goalie: true, saveP: 0.5 }));
+  } else {
+    partner = null;
+    for (const r of ['W1', 'W2', 'D1', 'D2']) skaters.push(makeEntity('home', r));
+    for (const r of ['C', 'W1', 'W2', 'D1', 'D2']) skaters.push(makeEntity('away', r));
+    goalies.push(makeEntity('home', 'G', { goalie: true }));
+    goalies.push(makeEntity('away', 'G', { goalie: true }));
+  }
+  for (const c of cones) c.group.visible = mode === 'practice';
+}
+
+function faceoff() {
+  for (const s of skaters) placeAtSpot(s);
+  for (const g of goalies) placeAtSpot(g);
+  puck.carrier = null;
+  puck.passer = null;
+  puck.x = 0;
+  puck.z = 0;
+  puck.vx = 0;
+  puck.vz = 0;
+  game.phase = 'faceoff';
+  game.phaseT = 1.2;
+  showBanner('FACEOFF', 1.0);
+}
+
+/* ---------------- Movement ---------------- */
+function moveBody(s, dt) {
+  s.x += s.vx * dt;
+  s.z += s.vz * dt;
+  if (s.x > PLAYER_X) { s.x = PLAYER_X; s.vx = 0; }
+  else if (s.x < -PLAYER_X) { s.x = -PLAYER_X; s.vx = 0; }
+  if (Math.abs(s.z) > PLAYER_Z) { s.z = Math.sign(s.z) * PLAYER_Z; s.vz = 0; }
+}
+
+function updateHuman(s, dt) {
+  const f = dirOf(s.h);
+  const r = { x: -f.z, z: f.x }; // right-hand vector
+  let ax = (keys.w ? 1 : 0) - (keys.s ? 1 : 0);
+  let az = (keys.d ? 1 : 0) - (keys.a ? 1 : 0);
+  const len = Math.hypot(ax, az);
+  let tvx = 0;
+  let tvz = 0;
+  let rate = GLIDE_DECEL;
+  if (len > 0) {
+    ax /= len;
+    az /= len;
+    const sp = SKATE_SPEED * (keys.shift ? 1.35 : 1);
+    tvx = (f.x * ax + r.x * az) * sp;
+    tvz = (f.z * ax + r.z * az) * sp;
+    rate = SKATE_ACCEL;
+  }
+  const k = 1 - Math.exp(-rate * dt);
+  s.vx += (tvx - s.vx) * k;
+  s.vz += (tvz - s.vz) * k;
+  moveBody(s, dt);
+}
+
+// Simple steering used by AI skaters and the practice partner
+function steer(s, tx, tz, speed, dt, accel = 10) {
+  const dx = tx - s.x;
+  const dz = tz - s.z;
+  const d = Math.hypot(dx, dz);
+  const ux = d > 0.01 ? dx / d : 0;
+  const uz = d > 0.01 ? dz / d : 0;
+  const want = Math.min(speed, d * 2);
+  const dvx = ux * want - s.vx;
+  const dvz = uz * want - s.vz;
+  const dv = Math.hypot(dvx, dvz);
+  const maxDv = accel * dt;
+  if (dv > maxDv) {
+    s.vx += (dvx * maxDv) / dv;
+    s.vz += (dvz * maxDv) / dv;
+  } else {
+    s.vx += dvx;
+    s.vz += dvz;
+  }
+  moveBody(s, dt);
+  if (Math.hypot(s.vx, s.vz) > 0.8) s.h = Math.atan2(s.vz, s.vx);
+}
+
+function updateGoalie(g, dt) {
+  const att = TEAMS[g.team].attack;
+  g.x = -att * GOALIE_X;
+  g.h = att > 0 ? 0 : Math.PI;
+  const tz = clamp(puck.z * 0.5, -1.4, 1.4);
+  g.z += clamp(tz - g.z, -4.5 * dt, 4.5 * dt);
+}
+
+function updatePartner(s, dt) {
+  if (puck.carrier === s) {
+    s.carryT += dt;
+    if (s.carryT > 0.9) passTo(s, me.x, me.z);
+    steer(s, PARTNER_SPOT.x, PARTNER_SPOT.z, 0, dt);
+    return;
+  }
+  if (!puck.carrier && dist(s, puck) < 5) {
+    steer(s, puck.x, puck.z, 7, dt);
+    return;
+  }
+  steer(s, PARTNER_SPOT.x, PARTNER_SPOT.z, 4, dt);
+}
+
+function nearestOf(list, x, z) {
+  let best = null;
+  let bd = Infinity;
+  for (const s of list) {
+    const d = Math.hypot(s.x - x, s.z - z);
+    if (d < bd) { bd = d; best = s; }
+  }
+  return best;
+}
+
+function nearestEnemyDist(m) {
+  let best = Infinity;
+  for (const o of [...skaters, ...goalies]) {
+    if (o.team !== m.team) best = Math.min(best, dist(o, m));
+  }
+  return best;
+}
+
+function updateAI(s, dt) {
+  const att = TEAMS[s.team].attack;
+
+  if (puck.carrier === s) {
+    s.carryT += dt;
+    if (s.carryT >= s.decideT) {
+      if (!tryShoot(s) && !tryPass(s)) s.decideT = s.carryT + 0.5;
+    }
+    if (puck.carrier === s) steer(s, s.x + att * 6, s.z * 0.7, 6, dt);
+    return;
+  }
+
+  // The human is not AI-controlled, so AI teammates pick the chaser among themselves
+  const mates = skaters.filter((m) => m.team === s.team && !m.human);
+  if (!puck.carrier && nearestOf(mates, puck.x, puck.z) === s) {
+    steer(s, puck.x + puck.vx * 0.3, puck.z + puck.vz * 0.3, 8.5, dt);
+    return;
+  }
+  if (puck.carrier && puck.carrier.team !== s.team) {
+    const c = puck.carrier;
+    if (nearestOf(mates, c.x, c.z) === s && dist(s, c) < 16) {
+      steer(s, c.x, c.z, 8, dt);
+      return;
+    }
+  }
+
+  const [fx, fz] = SPOTS[s.role];
+  const pushX = s.role.startsWith('D') ? 0.12 : 0.25;
+  steer(s, att * fx + puck.x * pushX, fz + puck.z * 0.35, 6.5, dt);
+}
+
+function separate() {
+  for (let i = 0; i < skaters.length; i++) {
+    for (let j = i + 1; j < skaters.length; j++) {
+      const a = skaters[i];
+      const b = skaters[j];
+      const dx = b.x - a.x;
+      const dz = b.z - a.z;
+      const d = Math.hypot(dx, dz);
+      if (d > 0 && d < 0.9) {
+        const push = (0.9 - d) / 2;
+        const ux = dx / d;
+        const uz = dz / d;
+        a.x -= ux * push; a.z -= uz * push;
+        b.x += ux * push; b.z += uz * push;
+      }
+    }
+  }
+}
+
+/* ---------------- Puck handling ---------------- */
+function releasePuck(s, vx, vz) {
+  puck.carrier = null;
+  puck.passer = s;
+  puck.vx = vx;
+  puck.vz = vz;
+  s.cool = 0.5;
+}
+
+function passTo(s, tx, tz) {
+  const dx = tx - puck.x;
+  const dz = tz - puck.z;
+  const d = Math.hypot(dx, dz) || 1;
+  const v = clamp(d * ICE_FRICTION * 1.3, 6, 22);
+  releasePuck(s, (dx / d) * v, (dz / d) * v);
+}
+
+function shootAt(s, dx, dz, power) {
+  const v = 12 + 22 * power;
+  releasePuck(s, dx * v, dz * v);
+}
+
+function givePuck(s) {
+  if (game.mode === 'practice' && s === partner && puck.passer === me) game.passes++;
+  puck.carrier = s;
+  puck.passer = null;
+  s.carryT = 0;
+  s.decideT = rand(1.0, 2.4);
+}
+
+function transfer(s) {
+  givePuck(s);
+}
+
+function checkPickup() {
+  if (puck.carrier) return;
+  if (Math.hypot(puck.vx, puck.vz) > 18) return;
+  let best = null;
+  let bd = 1.2;
+  for (const s of skaters) {
+    if (s.cool > 0) continue;
+    const d = dist(s, puck);
+    if (d < bd) { bd = d; best = s; }
+  }
+  if (best) givePuck(best);
+}
+
+function checkSteal(dt) {
+  const c = puck.carrier;
+  if (!c) return;
+  for (const s of skaters) {
+    if (s.team === c.team || s.human) continue;
+    if (dist(s, c) < 1.2 && Math.random() < 0.35 * dt) {
+      transfer(s);
+      return;
+    }
+  }
+}
+
+function pokeCheck() {
+  if (!playable() || me.pokeCd > 0) return;
+  me.pokeCd = 0.9;
+  const c = puck.carrier;
+  if (!c || c.team === me.team) return;
+  if (dist(me, c) < 2.0 && Math.random() < 0.55) transfer(me);
+}
+
+function tryShoot(s) {
+  const att = TEAMS[s.team].attack;
+  const gx = att * RINK.goalX;
+  if (Math.hypot(gx - s.x, s.z) > 19) return false;
+  if (Math.random() < 0.35 && s.carryT < 3.5) return false;
+  const tz = rand(-0.9, 0.9);
+  const dx = gx - s.x;
+  const dz = tz - s.z;
+  const d = Math.hypot(dx, dz) || 1;
+  shootAt(s, dx / d, dz / d, rand(0.6, 1));
+  return true;
+}
+
+function tryPass(s) {
+  const att = TEAMS[s.team].attack;
+  let best = null;
+  let bestScore = -Infinity;
+  for (const m of skaters) {
+    if (m === s || m.team !== s.team) continue;
+    const d = dist(m, s);
+    if (d < 4 || d > 26) continue;
+    const open = Math.min(nearestEnemyDist(m), 7);
+    const score = (m.x - s.x) * att * 0.6 + open - d * 0.08 + rand(0, 2);
+    if (score > bestScore) { bestScore = score; best = m; }
+  }
+  if (!best) return false;
+  if (bestScore < 0 && s.carryT < 2.5) return false;
+  passTo(s, best.x + best.vx * 0.4, best.z + best.vz * 0.4);
+  return true;
+}
+
+function humanPass() {
+  if (!playable() || puck.carrier !== me) return;
+  const f = dirOf(me.h);
+  let best = null;
+  let bestScore = Infinity;
+  for (const m of skaters) {
+    if (m === me || m.team !== me.team) continue;
+    const dx = m.x - me.x;
+    const dz = m.z - me.z;
+    const d = Math.hypot(dx, dz);
+    if (d < 3 || d > 32) continue;
+    const ang = Math.acos(clamp((dx * f.x + dz * f.z) / d, -1, 1));
+    if (ang > 0.7) continue; // within ~40 degrees of where you're looking
+    const score = ang * 2 + d * 0.03;
+    if (score < bestScore) { bestScore = score; best = m; }
+  }
+  if (best) passTo(me, best.x + best.vx * 0.5, best.z + best.vz * 0.5);
+  else passTo(me, me.x + f.x * 12, me.z + f.z * 12);
+}
+
+function updatePuck(dt) {
+  if (puck.carrier) {
+    const c = puck.carrier;
+    const f = dirOf(c.h);
+    puck.x = c.x + f.x * 0.85;
+    puck.z = c.z + f.z * 0.85;
+    puck.vx = c.vx;
+    puck.vz = c.vz;
+    return;
+  }
+
+  const k = Math.exp(-ICE_FRICTION * dt);
+  puck.vx *= k;
+  puck.vz *= k;
+  puck.x += puck.vx * dt;
+  puck.z += puck.vz * dt;
+
+  if (Math.abs(puck.z) > WALL_Z) {
+    puck.z = Math.sign(puck.z) * WALL_Z;
+    puck.vz *= -0.6;
+  }
+  if (Math.abs(puck.x) > RINK.goalX) {
+    if (Math.abs(puck.z) < RINK.mouth) {
+      onGoal(puck.x > 0 ? 'home' : 'away');
+      return;
+    }
+    puck.x = Math.sign(puck.x) * RINK.goalX;
+    puck.vx *= -0.5;
+  }
+
+  // Goalie saves: roll once per approach
+  for (const g of goalies) {
+    if (g.cool > 0 || Math.sign(puck.vx) !== Math.sign(g.x)) continue;
+    if (Math.abs(puck.x - g.x) < 1.6 && Math.abs(puck.z - g.z) < 1.2) {
+      g.cool = 0.6;
+      if (Math.random() < g.saveP) {
+        const side = -Math.sign(g.x); // away from the goalie
+        puck.x = g.x + side * 0.8;
+        puck.vx = side * rand(6, 12);
+        puck.vz = rand(-6, 6);
+        puck.passer = null;
+        return;
+      }
+    }
+  }
+}
+
+/* ---------------- Game flow ---------------- */
+function onGoal(team) {
+  if (game.phase === 'goal' || game.phase === 'over') return;
+  if (game.mode === 'practice' && team !== 'home') {
+    // Puck slid into your own net during practice: no goal, just restart with you
+    showBanner('Own net, no goal', 1.2);
+    puck.x = me.x;
+    puck.z = me.z;
+    givePuck(me);
+    return;
+  }
+  puck.carrier = null;
+  puck.vx = 0;
+  puck.vz = 0;
+  game.phase = 'goal';
+  if (game.mode === 'practice') {
+    game.goals++;
+    game.phaseT = 1.2;
+    showBanner('GOAL!', 1.2);
+  } else {
+    game.score[team]++;
+    game.phaseT = 2.4;
+    showBanner(`GOAL! ${TEAMS[team].name}`, 2.2);
+  }
+}
+
+function afterGoal() {
+  if (game.mode === 'practice') {
+    puck.x = me.x;
+    puck.z = me.z;
+    givePuck(me);
+    game.phase = 'play';
+  } else {
+    faceoff();
+  }
+}
+
+function endPeriod() {
+  puck.carrier = null;
+  puck.vx = 0;
+  puck.vz = 0;
+  if (game.period < PERIOD_COUNT) {
+    game.phase = 'intermission';
+    openModal(
+      `End of Period ${game.period}`,
+      `HOME ${game.score.home} - ${game.score.away} ST. BONAVENTURE`,
+      [{
+        label: `Start Period ${game.period + 1}`,
+        fn: () => {
+          game.period++;
+          game.clock = PERIOD_LENGTH;
+          faceoff();
+        },
+      }]
+    );
+  } else {
+    game.phase = 'over';
+    const h = game.score.home;
+    const a = game.score.away;
+    const result = h > a ? 'You win!' : h < a ? 'St. Bonaventure wins.' : 'Tie game.';
+    openModal(
+      'Final',
+      `HOME ${h} - ${a} ST. BONAVENTURE. ${result}`,
+      [
+        { label: 'Play Again', fn: startGame },
+        { label: 'Back to Practice', fn: startPractice },
+      ]
+    );
+  }
+}
+
+function updatePhases(dt) {
+  if (game.phase === 'goal') {
+    game.phaseT -= dt;
+    if (game.phaseT <= 0) afterGoal();
+  } else if (game.phase === 'faceoff') {
+    game.phaseT -= dt;
+    if (game.phaseT <= 0) game.phase = 'play';
+  } else if (game.phase === 'play' && game.mode === 'game') {
+    game.clock -= dt;
+    if (game.clock <= 0) {
+      game.clock = 0;
+      endPeriod();
+    }
+  }
+}
+
+function allDrillsDone() {
+  return game.coneIdx >= CONES.length && game.stickT >= 10 &&
+    game.passes >= 3 && game.goals >= 3;
+}
+
+function updatePractice(dt) {
+  if (puck.carrier === me && Math.hypot(me.vx, me.vz) > 1.5 && game.stickT < 10) {
+    game.stickT = Math.min(10, game.stickT + dt);
+  }
+  if (game.coneIdx < CONES.length) {
+    const [cx, cz] = CONES[game.coneIdx];
+    if (Math.hypot(me.x - cx, me.z - cz) < 2.2) {
+      game.coneIdx++;
+      updateConeColors();
+    }
+  }
+  if (!game.practiceDone && allDrillsDone()) {
+    game.practiceDone = true;
+    openModal(
+      'Practice complete!',
+      'Skating, stickhandling, passing and shooting: all done. Ready for game day against St. Bonaventure?',
+      [
+        { label: 'Play St. Bonaventure', fn: startGame },
+        { label: 'Keep practicing', fn: () => {} },
+      ]
+    );
+  }
+}
+
+/* ---------------- Session control ---------------- */
+function beginSession(label) {
+  running = true;
+  paused = false;
+  modalOpen = false;
+  pitch = 0;
+  charging = false;
+  charge = 0;
+  puck.mesh.visible = true;
+  $('hud').classList.remove('hidden');
+  $('crosshair').classList.remove('hidden');
+  $('hud-mode').textContent = label;
+}
+
+function startPractice() {
+  hideOverlay();
+  game.mode = 'practice';
+  game.phase = 'play';
+  game.coneIdx = 0;
+  game.stickT = 0;
+  game.passes = 0;
+  game.goals = 0;
+  game.practiceDone = false;
+  buildRoster('practice');
+  me.x = PRACTICE_START.x;
+  me.z = PRACTICE_START.z;
+  me.h = 0;
+  puck.passer = null;
+  givePuck(me);
+  updateConeColors();
+  beginSession('PRACTICE');
+  showBanner('Practice: finish all 4 drills', 2.5);
+  requestLock();
+}
+
+function startGame() {
+  hideOverlay();
+  game.mode = 'game';
+  game.period = 1;
+  game.clock = PERIOD_LENGTH;
+  game.score = { home: 0, away: 0 };
+  buildRoster('game');
+  faceoff();
+  beginSession('GAME');
+  showBanner('vs ST. BONAVENTURE', 2.5);
+  requestLock();
+}
+
+/* ---------------- UI ---------------- */
+function showOverlay(title, html, label, onClick) {
+  $('overlay-title').textContent = title;
+  $('overlay-text').innerHTML = html;
+  const btn = $('overlay-btn');
+  btn.textContent = label;
+  btn.onclick = onClick;
+  $('overlay').classList.remove('hidden');
+}
+
+function hideOverlay() {
+  $('overlay').classList.add('hidden');
+}
+
+function showPause() {
+  paused = true;
+  showOverlay('Paused', '<p>Click resume to get back on the ice.</p>', 'Resume', requestLock);
+}
+
+function openModal(title, text, actions) {
+  modalOpen = true;
+  paused = true;
+  $('modal-title').textContent = title;
+  $('modal-text').textContent = text;
+  const box = $('modal-actions');
+  box.innerHTML = '';
+  actions.forEach((a, i) => {
+    const b = document.createElement('button');
+    b.className = 'btn' + (i > 0 ? ' btn-alt' : '');
+    b.textContent = a.label;
+    b.onclick = () => {
+      closeModal();
+      a.fn();
+    };
+    box.appendChild(b);
+  });
+  $('modal').classList.remove('hidden');
+  if (document.pointerLockElement) document.exitPointerLock();
+}
+
+function closeModal() {
+  modalOpen = false;
+  paused = false;
+  $('modal').classList.add('hidden');
+  requestLock();
+}
+
+function showBanner(text, seconds) {
+  const el = $('banner');
+  el.textContent = text;
+  el.classList.remove('hidden');
+  bannerT = seconds;
+}
+
+function renderChecklist() {
+  const items = [
+    ['Skate through the cones in order', `${game.coneIdx}/${CONES.length}`, game.coneIdx >= CONES.length],
+    ['Stickhandle: keep the puck moving 10 sec', `${Math.floor(game.stickT)}/10 s`, game.stickT >= 10],
+    ['Pass to your partner 3 times (E)', `${game.passes}/3`, game.passes >= 3],
+    ['Score 3 goals on the practice net', `${game.goals}/3`, game.goals >= 3],
+  ];
+  const footer = game.practiceDone
+    ? '<li class="title">Press ENTER to play St. Bonaventure</li>'
+    : '';
+  $('hud-checklist').innerHTML =
+    '<li class="title">PRACTICE DRILLS</li>' +
+    items.map(([t, v, done]) =>
+      `<li class="${done ? 'done' : ''}">${t} <b>${v}</b></li>`).join('') + footer;
+}
+
+function renderHUD() {
+  const isGame = game.mode === 'game';
+  $('hud-game').classList.toggle('hidden', !isGame);
+  $('hud-checklist').classList.toggle('hidden', isGame);
+  if (isGame) {
+    $('hud-home-score').textContent = game.score.home;
+    $('hud-away-score').textContent = game.score.away;
+    $('hud-clock').textContent = formatClock(game.clock);
+    $('hud-period').textContent = `P${game.period}`;
+  } else {
+    renderChecklist();
+  }
+}
+
+function updateCharge(dt) {
+  const show = charging && puck.carrier === me;
+  if (show) charge = Math.min(1, charge + 0.9 * dt);
+  else charge = 0;
+  $('charge').classList.toggle('hidden', !show);
+  $('charge-fill').style.width = `${Math.round(charge * 100)}%`;
+}
+
+/* ---------------- Input ---------------- */
+function playable() {
+  return running && !paused && !modalOpen && document.pointerLockElement === renderer.domElement;
+}
+
+function requestLock() {
+  if (!renderer) return;
+  const p = renderer.domElement.requestPointerLock();
+  if (p && p.catch) p.catch(() => {});
+}
+
+function startCharge() {
+  if (playable()) charging = true;
+}
+
+function releaseCharge() {
+  if (!charging) return;
+  charging = false;
+  if (playable() && puck.carrier === me) {
+    const f = dirOf(me.h);
+    shootAt(me, f.x, f.z, Math.max(0.12, charge));
+  }
+  charge = 0;
+}
+
+function bindInput() {
+  document.addEventListener('keydown', (e) => {
+    if (e.code === 'Space') e.preventDefault();
+    switch (e.code) {
+      case 'KeyW': keys.w = true; break;
+      case 'KeyA': keys.a = true; break;
+      case 'KeyS': keys.s = true; break;
+      case 'KeyD': keys.d = true; break;
+      case 'ShiftLeft':
+      case 'ShiftRight': keys.shift = true; break;
+      case 'Space': if (!e.repeat) startCharge(); break;
+      case 'KeyE': if (!e.repeat) humanPass(); break;
+      case 'KeyF': if (!e.repeat) pokeCheck(); break;
+      case 'Enter':
+        if (!e.repeat && game.mode === 'practice' && game.practiceDone && playable()) startGame();
+        break;
+    }
+  });
+  document.addEventListener('keyup', (e) => {
+    switch (e.code) {
+      case 'KeyW': keys.w = false; break;
+      case 'KeyA': keys.a = false; break;
+      case 'KeyS': keys.s = false; break;
+      case 'KeyD': keys.d = false; break;
+      case 'ShiftLeft':
+      case 'ShiftRight': keys.shift = false; break;
+      case 'Space': releaseCharge(); break;
+    }
+  });
+  document.addEventListener('mousedown', (e) => {
+    if (!document.pointerLockElement && running && !modalOpen) {
+      requestLock();
+      return;
+    }
+    if (e.button === 0) startCharge();
+    if (e.button === 2 && playable()) humanPass();
+  });
+  document.addEventListener('mouseup', (e) => {
+    if (e.button === 0) releaseCharge();
+  });
+  document.addEventListener('contextmenu', (e) => e.preventDefault());
+  document.addEventListener('mousemove', (e) => {
+    if (!playable()) return;
+    me.h += e.movementX * 0.0022;
+    pitch = clamp(pitch - e.movementY * 0.0022, -1.3, 1.3);
+  });
+  document.addEventListener('pointerlockchange', () => {
+    const locked = document.pointerLockElement === renderer.domElement;
+    if (locked) {
+      paused = false;
+      hideOverlay();
+    } else if (running && !modalOpen) {
+      showPause();
+    }
+  });
+}
+
+/* ---------------- Main loop ---------------- */
+function syncMeshes() {
+  for (const s of [...skaters, ...goalies]) {
+    s.mesh.position.set(s.x, 0, s.z);
+    s.mesh.rotation.y = faceRot(s.h);
+  }
+  puck.mesh.position.set(puck.x, 0.025, puck.z);
+  camera.position.set(me.x, EYE_HEIGHT, me.z);
+  camera.rotation.set(pitch, faceRot(me.h), 0);
+}
+
+function simulate(dt) {
+  for (const s of skaters) {
+    s.cool = Math.max(0, s.cool - dt);
+    s.pokeCd = Math.max(0, s.pokeCd - dt);
+  }
+  for (const g of goalies) g.cool = Math.max(0, g.cool - dt);
+
+  updatePhases(dt);
+  const frozen = game.phase !== 'play';
+
+  for (const s of skaters) {
+    if (frozen) {
+      s.vx = 0;
+      s.vz = 0;
+      continue;
+    }
+    if (s.human) updateHuman(s, dt);
+    else if (game.mode === 'practice') updatePartner(s, dt);
+    else updateAI(s, dt);
+  }
+  for (const g of goalies) updateGoalie(g, dt);
+  separate();
+
+  if (!frozen) checkPickup();
+  updatePuck(dt);
+  if (!frozen) checkSteal(dt);
+  if (game.mode === 'practice' && game.phase === 'play') updatePractice(dt);
+
+  updateCharge(dt);
+  renderHUD();
+}
+
+function loop(now) {
+  const dt = Math.min(0.05, (now - last) / 1000);
+  last = now;
+  if (bannerT > 0) {
+    bannerT -= dt;
+    if (bannerT <= 0) $('banner').classList.add('hidden');
+  }
+  if (running && !paused) simulate(dt);
+  syncMeshes();
+  renderer.render(scene, camera);
+  requestAnimationFrame(loop);
+}
+
+function onResize() {
+  camera.aspect = window.innerWidth / window.innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(window.innerWidth, window.innerHeight);
+}
+
+/* ---------------- Boot ---------------- */
+const INTRO_HTML = `
+  <p>Learn the basics on the practice rink, then take the ice against St. Bonaventure.</p>
+  <ul class="controls">
+    <li><b>W A S D</b> skate</li>
+    <li><b>Mouse</b> look and turn</li>
+    <li><b>Hold Space / Left Click</b> charge a shot, release to fire</li>
+    <li><b>E</b> pass &nbsp; <b>Right Click</b> pass &nbsp; <b>F</b> poke check</li>
+    <li><b>Shift</b> sprint &nbsp; <b>Esc</b> pause</li>
+  </ul>`;
+
+function init() {
+  initThree();
+  buildRink();
+  buildStands();
+  buildCones();
+  buildPuck();
+  buildRoster('practice');
+  bindInput();
+  window.addEventListener('resize', onResize);
+  showOverlay('Hockey: First Person', INTRO_HTML, 'Start Practice', startPractice);
+  requestAnimationFrame(loop);
+}
+
+init();

@@ -6,7 +6,39 @@ const app = new Hono()
 app.use(renderer)
 
 app.get('/', (c) => {
-  return c.render(<h1>Hello!</h1>)
+  return c.render(
+    <main id="game-root">
+      <div id="hud" class="hidden">
+        <div id="hud-game" class="hidden scoreboard">
+          <span class="sb-team">HOME <b id="hud-home-score">0</b></span>
+          <span class="sb-clock"><span id="hud-period">P1</span> <b id="hud-clock">2:00</b></span>
+          <span class="sb-team">ST. BONAVENTURE <b id="hud-away-score">0</b></span>
+        </div>
+        <div id="hud-mode" class="mode-tag">PRACTICE</div>
+        <ul id="hud-checklist" class="checklist"></ul>
+      </div>
+
+      <div id="crosshair" class="hidden"></div>
+      <div id="charge" class="hidden"><div id="charge-fill"></div></div>
+      <div id="banner" class="hidden"></div>
+
+      <section id="overlay" class="screen">
+        <div class="panel">
+          <h1 id="overlay-title"></h1>
+          <div id="overlay-text"></div>
+          <button id="overlay-btn" class="btn" type="button"></button>
+        </div>
+      </section>
+
+      <section id="modal" class="screen hidden">
+        <div class="panel">
+          <h2 id="modal-title"></h2>
+          <p id="modal-text"></p>
+          <div id="modal-actions" class="actions"></div>
+        </div>
+      </section>
+    </main>
+  )
 })
 
 export default app
