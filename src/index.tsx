@@ -10,7 +10,7 @@ app.get('/', (c) => {
     <main id="game-root">
       <div id="hud" class="hidden">
         <div id="hud-game" class="hidden scoreboard">
-          <span class="sb-team">HOME <b id="hud-home-score">0</b></span>
+          <span class="sb-team">CARDINALS <b id="hud-home-score">0</b></span>
           <span class="sb-clock"><span id="hud-period">P1</span> <b id="hud-clock">2:00</b></span>
           <span class="sb-team">ST. BONAVENTURE <b id="hud-away-score">0</b></span>
         </div>

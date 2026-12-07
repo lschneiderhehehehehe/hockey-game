@@ -8,7 +8,10 @@
 
 ## Features
 ### Done
-- First-person skating, mouse look, and a stick in view
+- First-person skating with momentum (thrust, glide, grip, and carving turns), mouse look, and a stick in view
+- Red Cardinals home team with a cardinal crest on the jersey and at center ice
+- St. Bonaventure in gold and green
+- Crowd in the stands during games (cheers after goals)
 - Practice drills (checklist in the HUD):
   1. Skate through 6 cones in order
   2. Stickhandle (keep the puck for 10 seconds while moving)

@@ -14,9 +14,22 @@ const PLAYER_X = 27.6;       // skaters stay in front of the net
 const PLAYER_Z = 12.6;
 const EYE_HEIGHT = 1.6;
 const ICE_FRICTION = 0.45;   // puck slide decay (higher = stops sooner)
-const SKATE_SPEED = 9;
-const SKATE_ACCEL = 9;       // how fast the human changes velocity while skating
-const GLIDE_DECEL = 1.2;     // how fast the human coasts with no input
+// Skating physics: thrust pushes along the heading, glide keeps forward speed
+// with little friction, and grip bleeds off sideways speed (so turns carve).
+const SKATE = {
+  thrust: 7.5,      // forward push from a stride
+  sprintMul: 1.35,  // Shift multiplier on thrust and top speed
+  brake: 14,        // hard stop when holding S while moving forward
+  sideThrust: 9,    // A / D push sideways
+  maxFwd: 10,
+  maxBack: 3,
+  maxSide: 4.5,
+  glide: 0.25,      // coasting friction (lower = longer glides)
+  grip: 5.5,        // sideways grip while skating normally
+  strafeGrip: 2.5,  // sideways grip while pushing A / D (slidier)
+  slideGrip: 1.8,   // sideways grip while hockey-stopping
+  turnRate: 4.5,    // AI turning speed, radians per second
+};
 const GOALIE_X = 27.2;
 const PERIOD_LENGTH = 120;
 const PERIOD_COUNT = 3;
@@ -24,8 +37,8 @@ const PRACTICE_START = { x: -10, z: 0 };
 const PARTNER_SPOT = { x: 12, z: -4 };
 const CONES = [[-16, -7], [-16, 7], [-6, 7], [-6, -7], [4, -7], [4, 7]];
 const TEAMS = {
-  home: { name: 'HOME', jersey: 0x1d4ed8, trim: 0xf5c400, pants: 0x1e293b, attack: 1 },
-  away: { name: 'ST. BONAVENTURE', jersey: 0x6b3a1e, trim: 0xffffff, pants: 0x3f2a1a, attack: -1 },
+  home: { name: 'CARDINALS', jersey: 0xc8102e, trim: 0xffffff, pants: 0xe5e7eb, attack: 1 },
+  away: { name: 'ST. BONAVENTURE', jersey: 0xf2b705, trim: 0x0b6e3a, pants: 0x0b5d34, attack: -1 },
 };
 // Formation spots: [forward offset toward attacking net, z]
 const SPOTS = { C: [-0.6, 0], W1: [3.5, 6], W2: [3.5, -6], D1: [-9, 4.5], D2: [-9, -4.5] };
@@ -38,6 +51,8 @@ const dirOf = (h) => ({ x: Math.cos(h), z: Math.sin(h) });
 // Three.js models and cameras face -Z by default.
 const faceRot = (h) => -h - Math.PI / 2;
 const dist = (a, b) => Math.hypot(a.x - b.x, a.z - b.z);
+const pick = (arr) => arr[Math.floor(Math.random() * arr.length)];
+const wrapAngle = (a) => Math.atan2(Math.sin(a), Math.cos(a));
 const $ = (id) => document.getElementById(id);
 const formatClock = (t) => {
   const s = Math.max(0, Math.ceil(t));
@@ -75,6 +90,45 @@ const game = {
   goals: 0,
   practiceDone: false,
 };
+
+/* ---------------- Cardinal logo (canvas texture) ---------------- */
+let cardinalTex = null;
+function cardinalTexture() {
+  if (cardinalTex) return cardinalTex;
+  const c = document.createElement('canvas');
+  c.width = 256;
+  c.height = 256;
+  const g = c.getContext('2d');
+  // White crest with black ring
+  g.beginPath(); g.arc(128, 128, 122, 0, Math.PI * 2);
+  g.fillStyle = '#ffffff'; g.fill();
+  g.lineWidth = 10; g.strokeStyle = '#111111'; g.stroke();
+  // Branch
+  g.strokeStyle = '#6b4f2a'; g.lineWidth = 9; g.lineCap = 'round';
+  g.beginPath(); g.moveTo(40, 196); g.quadraticCurveTo(128, 178, 216, 186); g.stroke();
+  // Tail
+  g.fillStyle = '#9b0c22';
+  g.beginPath(); g.moveTo(92, 160); g.lineTo(52, 196); g.lineTo(66, 204); g.lineTo(108, 178); g.closePath(); g.fill();
+  // Body and wing
+  g.fillStyle = '#c8102e';
+  g.beginPath(); g.ellipse(124, 146, 56, 42, -0.35, 0, Math.PI * 2); g.fill();
+  g.fillStyle = '#9b0c22';
+  g.beginPath(); g.ellipse(112, 150, 36, 22, -0.45, 0, Math.PI * 2); g.fill();
+  // Head and crest
+  g.fillStyle = '#c8102e';
+  g.beginPath(); g.arc(152, 96, 34, 0, Math.PI * 2); g.fill();
+  g.beginPath(); g.moveTo(138, 72); g.lineTo(126, 36); g.lineTo(168, 64); g.closePath(); g.fill();
+  // Black mask, beak, eye
+  g.fillStyle = '#111111';
+  g.beginPath(); g.ellipse(170, 96, 16, 14, 0, 0, Math.PI * 2); g.fill();
+  g.fillStyle = '#f5a524';
+  g.beginPath(); g.moveTo(180, 88); g.lineTo(206, 100); g.lineTo(180, 108); g.closePath(); g.fill();
+  g.fillStyle = '#ffffff'; g.beginPath(); g.arc(160, 88, 4, 0, Math.PI * 2); g.fill();
+  g.fillStyle = '#111111'; g.beginPath(); g.arc(161, 88, 2, 0, Math.PI * 2); g.fill();
+  cardinalTex = new THREE.CanvasTexture(c);
+  cardinalTex.colorSpace = THREE.SRGBColorSpace;
+  return cardinalTex;
+}
 
 /* ---------------- Materials & meshes ---------------- */
 const M = (color, extra = {}) =>
@@ -167,6 +221,14 @@ function buildRink() {
   stripe(0.12, RINK.hz * 2, 0xc8102e, RINK.goalX, 0);
   ring(4.5, 0x1d4ed8, 0, 0, 0.1);
   dot(0.25, 0xc8102e, 0, 0);
+  // Cardinal logo at center ice
+  const centerLogo = new THREE.Mesh(
+    new THREE.PlaneGeometry(3.2, 3.2),
+    new THREE.MeshBasicMaterial({ map: cardinalTexture(), transparent: true, depthWrite: false })
+  );
+  centerLogo.rotation.x = -Math.PI / 2;
+  centerLogo.position.set(0, 0.016, 0);
+  scene.add(centerLogo);
   for (const sx of [-1, 1]) {
     for (const sz of [-1, 1]) {
       ring(0.9, 0xc8102e, sx * 20, sz * 6.5, 0.08);
@@ -285,6 +347,16 @@ function buildSkaterMesh(team, isGoalie) {
   const belt = mk(new THREE.BoxGeometry(isGoalie ? 0.64 : 0.52, 0.07, 0.33), trim);
   belt.position.y = 0.86;
   g.add(torso, belt);
+  if (team === 'home') {
+    // Cardinal crest on the chest (front of the skater is -z)
+    const crest = new THREE.Mesh(
+      new THREE.PlaneGeometry(0.34, 0.34),
+      new THREE.MeshStandardMaterial({ map: cardinalTexture(), transparent: true, alphaTest: 0.5, roughness: 0.5 })
+    );
+    crest.position.set(0, 1.13, -0.166);
+    crest.rotation.y = Math.PI;
+    g.add(crest);
+  }
 
   for (const sx of [-0.34, 0.34]) {
     const arm = mk(new THREE.BoxGeometry(0.15, 0.6, 0.15), jersey);
@@ -379,6 +451,7 @@ function buildRoster(mode) {
     goalies.push(makeEntity('away', 'G', { goalie: true }));
   }
   for (const c of cones) c.group.visible = mode === 'practice';
+  if (crowd.bodies) crowd.bodies.visible = crowd.heads.visible = mode === 'game';
 }
 
 function faceoff() {
@@ -404,50 +477,60 @@ function moveBody(s, dt) {
   if (Math.abs(s.z) > PLAYER_Z) { s.z = Math.sign(s.z) * PLAYER_Z; s.vz = 0; }
 }
 
-function updateHuman(s, dt) {
+// Shared skating physics for every skater (human, AI, partner).
+// fwdAcc pushes along the heading, sideAcc pushes sideways.
+function skatePhysics(s, dt, fwdAcc, sideAcc, o = {}) {
   const f = dirOf(s.h);
-  const r = { x: -f.z, z: f.x }; // right-hand vector
-  let ax = (keys.w ? 1 : 0) - (keys.s ? 1 : 0);
-  let az = (keys.d ? 1 : 0) - (keys.a ? 1 : 0);
-  const len = Math.hypot(ax, az);
-  let tvx = 0;
-  let tvz = 0;
-  let rate = GLIDE_DECEL;
-  if (len > 0) {
-    ax /= len;
-    az /= len;
-    const sp = SKATE_SPEED * (keys.shift ? 1.35 : 1);
-    tvx = (f.x * ax + r.x * az) * sp;
-    tvz = (f.z * ax + r.z * az) * sp;
-    rate = SKATE_ACCEL;
-  }
-  const k = 1 - Math.exp(-rate * dt);
-  s.vx += (tvx - s.vx) * k;
-  s.vz += (tvz - s.vz) * k;
+  const r = { x: -f.z, z: f.x };
+  const grip = o.grip ?? SKATE.grip;
+  const maxFwd = o.maxFwd ?? SKATE.maxFwd;
+  s.vx += (f.x * fwdAcc + r.x * sideAcc) * dt;
+  s.vz += (f.z * fwdAcc + r.z * sideAcc) * dt;
+  let vf = s.vx * f.x + s.vz * f.z;
+  let vs = s.vx * r.x + s.vz * r.z;
+  vf *= Math.exp(-SKATE.glide * dt);
+  vs *= Math.exp(-grip * dt);
+  vf = clamp(vf, -SKATE.maxBack, maxFwd);
+  vs = clamp(vs, -SKATE.maxSide, SKATE.maxSide);
+  s.vf = vf;
+  s.vs = vs;
+  s.vx = f.x * vf + r.x * vs;
+  s.vz = f.z * vf + r.z * vs;
   moveBody(s, dt);
 }
 
-// Simple steering used by AI skaters and the practice partner
-function steer(s, tx, tz, speed, dt, accel = 10) {
+// Human: W/S along the heading, A/D sideways, mouse turns the body
+function updateHuman(s, dt) {
+  const f = dirOf(s.h);
+  const vf = s.vx * f.x + s.vz * f.z;
+  const sprint = keys.shift ? SKATE.sprintMul : 1;
+  let fwd = 0;
+  if (keys.w) fwd = SKATE.thrust * sprint;
+  const braking = keys.s && vf > 1;
+  if (keys.s) fwd = braking ? -SKATE.brake : -SKATE.thrust * 0.4;
+  const side = (keys.d ? 1 : 0) - (keys.a ? 1 : 0);
+  let grip = SKATE.grip;
+  if (braking) grip = SKATE.slideGrip;
+  else if (side !== 0) grip = SKATE.strafeGrip;
+  skatePhysics(s, dt, fwd, side * SKATE.sideThrust, { grip, maxFwd: SKATE.maxFwd * sprint });
+}
+
+// Steering for AI skaters and the practice partner: turn toward the target at a
+// limited rate, then push forward with the same physics the human uses.
+function steer(s, tx, tz, speed, dt) {
   const dx = tx - s.x;
   const dz = tz - s.z;
   const d = Math.hypot(dx, dz);
-  const ux = d > 0.01 ? dx / d : 0;
-  const uz = d > 0.01 ? dz / d : 0;
-  const want = Math.min(speed, d * 2);
-  const dvx = ux * want - s.vx;
-  const dvz = uz * want - s.vz;
-  const dv = Math.hypot(dvx, dvz);
-  const maxDv = accel * dt;
-  if (dv > maxDv) {
-    s.vx += (dvx * maxDv) / dv;
-    s.vz += (dvz * maxDv) / dv;
-  } else {
-    s.vx += dvx;
-    s.vz += dvz;
-  }
-  moveBody(s, dt);
-  if (Math.hypot(s.vx, s.vz) > 0.8) s.h = Math.atan2(s.vz, s.vx);
+  const want = Math.atan2(dz, dx);
+  const diff = d > 0.4 ? wrapAngle(want - s.h) : 0;
+  s.h += clamp(diff, -SKATE.turnRate * dt, SKATE.turnRate * dt);
+  const remaining = d > 0.4 ? wrapAngle(want - s.h) : 0;
+  const facing = Math.max(0, Math.cos(remaining));
+  const f = dirOf(s.h);
+  const vf = s.vx * f.x + s.vz * f.z;
+  const target = Math.min(speed, d * 2) * facing;
+  const fwd = clamp((target - vf) * 4, -SKATE.brake * 0.6, SKATE.thrust);
+  skatePhysics(s, dt, fwd, 0, {});
 }
 
 function updateGoalie(g, dt) {
@@ -726,6 +809,7 @@ function onGoal(team) {
     showBanner('GOAL!', 1.2);
   } else {
     game.score[team]++;
+    crowd.cheer = 3.5;
     game.phaseT = 2.4;
     showBanner(`GOAL! ${TEAMS[team].name}`, 2.2);
   }
@@ -750,7 +834,7 @@ function endPeriod() {
     game.phase = 'intermission';
     openModal(
       `End of Period ${game.period}`,
-      `HOME ${game.score.home} - ${game.score.away} ST. BONAVENTURE`,
+      `${TEAMS.home.name} ${game.score.home} - ${game.score.away} ${TEAMS.away.name}`,
       [{
         label: `Start Period ${game.period + 1}`,
         fn: () => {
@@ -767,7 +851,7 @@ function endPeriod() {
     const result = h > a ? 'You win!' : h < a ? 'St. Bonaventure wins.' : 'Tie game.';
     openModal(
       'Final',
-      `HOME ${h} - ${a} ST. BONAVENTURE. ${result}`,
+      `${TEAMS.home.name} ${h} - ${a} ${TEAMS.away.name}. ${result}`,
       [
         { label: 'Play Again', fn: startGame },
         { label: 'Back to Practice', fn: startPractice },
@@ -1044,14 +1128,23 @@ function bindInput() {
 }
 
 /* ---------------- Main loop ---------------- */
-function syncMeshes() {
+function syncMeshes(dt) {
   for (const s of [...skaters, ...goalies]) {
+    const sp = Math.hypot(s.vx, s.vz);
+    s.stride = (s.stride || 0) + sp * dt * 2.2;
     s.mesh.position.set(s.x, 0, s.z);
-    s.mesh.rotation.y = faceRot(s.h);
+    // Lean into lateral motion (carving) and swing legs while skating
+    s.mesh.rotation.set(0, faceRot(s.h), clamp(-(s.vs || 0) * 0.03, -0.3, 0.3));
+    const legs = s.mesh.userData.legs.children;
+    const swing = Math.sin(s.stride) * Math.min(1, sp / 4) * 0.4;
+    legs[0].rotation.x = swing;
+    legs[1].rotation.x = -swing;
   }
   puck.mesh.position.set(puck.x, 0.025, puck.z);
-  camera.position.set(me.x, EYE_HEIGHT, me.z);
-  camera.rotation.set(pitch, faceRot(me.h), 0);
+  const sp = Math.hypot(me.vx, me.vz);
+  const bob = Math.abs(Math.sin(me.stride || 0)) * 0.025 * Math.min(1, sp / 4);
+  camera.position.set(me.x, EYE_HEIGHT + bob, me.z);
+  camera.rotation.set(pitch, faceRot(me.h), clamp((me.vs || 0) * 0.006, -0.06, 0.06));
 }
 
 function simulate(dt) {
@@ -1094,7 +1187,8 @@ function loop(now) {
     if (bannerT <= 0) $('banner').classList.add('hidden');
   }
   if (running && !paused) simulate(dt);
-  syncMeshes();
+  syncMeshes(dt);
+  updateCrowd(now / 1000, dt);
   renderer.render(scene, camera);
   requestAnimationFrame(loop);
 }
@@ -1103,6 +1197,73 @@ function onResize() {
   camera.aspect = window.innerWidth / window.innerHeight;
   camera.updateProjectionMatrix();
   renderer.setSize(window.innerWidth, window.innerHeight);
+}
+
+/* ---------------- Crowd (visible in game mode only) ---------------- */
+const crowd = { bodies: null, heads: null, people: [], cheer: 0 };
+const CROWD_SHIRTS = [0xc8102e, 0xc8102e, 0xf2b705, 0xf2b705, 0x0b6e3a, 0x0b6e3a, 0xffffff, 0x1e3a8a, 0x334155, 0xf97316, 0x111827];
+const CROWD_SKIN = [0xf1c7a0, 0xe0ac69, 0xc68642, 0x8d5524, 0x5c3b1e];
+const _m = new THREE.Matrix4();
+const _pos = new THREE.Vector3();
+const _quat = new THREE.Quaternion();
+const _scale = new THREE.Vector3(1, 1, 1);
+
+function buildCrowd() {
+  const spots = [];
+  for (let row = 0; row < 4; row++) {
+    const top = 0.8 + row * 0.9;
+    const zOff = RINK.hz + 3 + row * 1.8;
+    const xOff = RINK.hx + 3 + row * 1.8;
+    for (let x = -54; x <= 54; x += 0.95) {
+      for (const sz of [-1, 1]) {
+        if (Math.random() < 0.8) spots.push({ x: x + rand(-0.3, 0.3), y: top, z: sz * (zOff + rand(-0.3, 0.3)) });
+      }
+    }
+    for (let z = -19; z <= 19; z += 0.95) {
+      for (const sx of [-1, 1]) {
+        if (Math.random() < 0.8) spots.push({ x: sx * (xOff + rand(-0.3, 0.3)), y: top, z: z + rand(-0.3, 0.3) });
+      }
+    }
+  }
+  const bodies = new THREE.InstancedMesh(
+    new THREE.BoxGeometry(0.42, 0.7, 0.3),
+    new THREE.MeshStandardMaterial({ roughness: 0.8 }),
+    spots.length
+  );
+  const heads = new THREE.InstancedMesh(
+    new THREE.SphereGeometry(0.12, 10, 8),
+    new THREE.MeshStandardMaterial({ roughness: 0.7 }),
+    spots.length
+  );
+  const col = new THREE.Color();
+  spots.forEach((p, i) => {
+    p.phase = Math.random() * Math.PI * 2;
+    bodies.setColorAt(i, col.setHex(pick(CROWD_SHIRTS)));
+    heads.setColorAt(i, col.setHex(pick(CROWD_SKIN)));
+  });
+  bodies.visible = false;
+  heads.visible = false;
+  scene.add(bodies, heads);
+  Object.assign(crowd, { bodies, heads, people: spots });
+  updateCrowd(0, 0);
+}
+
+function updateCrowd(t, dt) {
+  const { bodies, heads, people } = crowd;
+  if (!bodies || !bodies.visible) return;
+  crowd.cheer = Math.max(0, crowd.cheer - dt);
+  const cheering = crowd.cheer > 0;
+  const amp = cheering ? 0.16 : 0.02;
+  const rate = cheering ? 10 : 2.5;
+  people.forEach((p, i) => {
+    const bob = Math.abs(Math.sin(t * rate + p.phase)) * amp;
+    _pos.set(p.x, p.y + 0.35 + bob, p.z);
+    bodies.setMatrixAt(i, _m.compose(_pos, _quat, _scale));
+    _pos.y = p.y + 0.82 + bob;
+    heads.setMatrixAt(i, _m.compose(_pos, _quat, _scale));
+  });
+  bodies.instanceMatrix.needsUpdate = true;
+  heads.instanceMatrix.needsUpdate = true;
 }
 
 /* ---------------- Boot ---------------- */
@@ -1120,6 +1281,7 @@ function init() {
   initThree();
   buildRink();
   buildStands();
+  buildCrowd();
   buildCones();
   buildPuck();
   buildRoster('practice');
