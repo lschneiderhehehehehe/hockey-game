@@ -1,7 +1,7 @@
 import { jsxRenderer } from 'hono/jsx-renderer'
 
 // Bump this whenever game.js or style.css change so browsers fetch the new files
-const ASSET_VERSION = '4';
+const ASSET_VERSION = '6';
 
 const importMap = JSON.stringify({
   imports: {

@@ -27,6 +27,7 @@ app.get('/', (c) => {
           <h1 id="overlay-title"></h1>
           <div id="overlay-text"></div>
           <button id="overlay-btn" class="btn" type="button"></button>
+          <button id="overlay-skip-btn" class="btn btn-alt hidden" type="button">Skip to Game vs St. Bonaventure</button>
         </div>
       </section>
 

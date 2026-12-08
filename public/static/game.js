@@ -198,9 +198,12 @@ function initThree() {
   shaft.position.set(0, 0, -0.6);
   const blade = mk(new THREE.BoxGeometry(0.06, 0.25, 0.35), M(0x111111));
   blade.position.set(0, -0.12, -1.25);
-  const glove = mk(new THREE.BoxGeometry(0.16, 0.16, 0.18), M(0xf5c400));
+  const glove = mk(new THREE.BoxGeometry(0.16, 0.16, 0.18), M(TEAMS.home.trim));
   glove.position.set(0, 0, -0.1);
-  fpStick.add(shaft, blade, glove);
+  // Red jersey sleeve running back toward the shoulder, so your team color shows
+  const sleeve = mk(new THREE.BoxGeometry(0.2, 0.2, 0.5), M(TEAMS.home.sleeve));
+  sleeve.position.set(0, -0.02, 0.25);
+  fpStick.add(shaft, blade, glove, sleeve);
   fpStick.position.set(0.28, -0.36, -0.45);
   fpStick.rotation.set(-0.2, -0.05, 0.1);
   camera.add(fpStick);
@@ -1031,6 +1034,9 @@ function showOverlay(title, html, label, onClick) {
   const btn = $('overlay-btn');
   btn.textContent = label;
   btn.onclick = onClick;
+  // The title screen also offers a shortcut straight to the game
+  $('overlay-skip-btn').classList.toggle('hidden', title !== 'Hockey: First Person');
+  $('overlay-skip-btn').onclick = startGame;
   $('overlay').classList.remove('hidden');
 }
 
