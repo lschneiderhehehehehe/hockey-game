@@ -65,6 +65,8 @@ const formatClock = (t) => {
 
 /* ---------------- State ---------------- */
 let renderer, scene, camera, fpStick;
+let fpSkates = [];      // skates seen when you look down at the ice
+let frameDt = 0;
 let pitch = 0;
 let me = null;          // human-controlled skater
 let partner = null;     // practice passing partner
@@ -207,6 +209,19 @@ function initThree() {
   fpStick.position.set(0.28, -0.36, -0.45);
   fpStick.rotation.set(-0.2, -0.05, 0.1);
   camera.add(fpStick);
+
+  // Skates: visible when you look down at the ice (camera is 1.6 above the ice)
+  for (const sx of [-0.14, 0.14]) {
+    const sk = new THREE.Group();
+    const boot = mk(new THREE.BoxGeometry(0.2, 0.22, 0.32), M(0x1f2937));
+    boot.position.set(0, -1.45, 0);
+    const blade = mk(new THREE.BoxGeometry(0.03, 0.04, 0.4), M(0xcbd5e1, { metalness: 0.7, roughness: 0.3 }));
+    blade.position.set(0, -1.58, 0);
+    sk.add(boot, blade);
+    sk.position.set(sx, 0, -0.55);
+    camera.add(sk);
+    fpSkates.push(sk);
+  }
 }
 
 function buildRink() {
@@ -340,14 +355,24 @@ function buildSkaterMesh(team, isGoalie) {
   const dark = M(0x111827);
   const g = new THREE.Group();
 
-  const legs = new THREE.Group();
-  const legMat = isGoalie ? trim : pants;
+  // Each leg pivots at the hip so strides swing forward and back. Skates are a
+  // black boot with a steel blade underneath.
+  const bootMat = M(0x1f2937);
+  const steel = M(0xcbd5e1, { metalness: 0.7, roughness: 0.3 });
+  const legs = [];
   for (const sx of [-0.13, 0.13]) {
-    const leg = mk(new THREE.BoxGeometry(isGoalie ? 0.3 : 0.2, 0.85, isGoalie ? 0.42 : 0.24), legMat);
-    leg.position.set(sx, 0.43, 0);
-    legs.add(leg);
+    const hip = new THREE.Group();
+    hip.position.set(sx, 0.86, 0);
+    const legPants = mk(new THREE.BoxGeometry(0.2, 0.62, 0.24), pants);
+    legPants.position.y = -0.31;
+    const boot = mk(new THREE.BoxGeometry(0.22, 0.2, 0.3), bootMat);
+    boot.position.y = -0.72;
+    const blade = mk(new THREE.BoxGeometry(0.03, 0.04, 0.36), steel);
+    blade.position.y = -0.84;
+    hip.add(legPants, boot, blade);
+    g.add(hip);
+    legs.push(hip);
   }
-  g.add(legs);
 
   const torso = mk(new THREE.BoxGeometry(isGoalie ? 0.62 : 0.5, 0.62, 0.32), jersey);
   torso.position.y = 1.12;
@@ -393,6 +418,72 @@ function buildSkaterMesh(team, isGoalie) {
   return g;
 }
 
+// Goalie: leg pads that fan out flat in the butterfly, a stick on the ice in front,
+// and a catching glove and blocker. Only the upper body drops on butterfly.
+function buildGoalieMesh(team) {
+  const t = TEAMS[team];
+  const jersey = M(t.jersey);
+  const trim = M(t.trim);
+  const sleeve = M(t.sleeve);
+  const pads = M(t.trim);
+  const skin = M(0xf1c7a0);
+  const wood = M(0x6b4f2a);
+  const g = new THREE.Group();
+  const root = new THREE.Group(); // upper body
+  g.add(root);
+
+  const legs = [];
+  for (const sx of [-0.14, 0.14]) {
+    const hip = new THREE.Group();
+    hip.position.set(sx, 0.86, 0);
+    const pad = mk(new THREE.BoxGeometry(0.26, 0.86, 0.46), pads);
+    pad.position.y = -0.43;
+    hip.add(pad);
+    g.add(hip);
+    legs.push(hip);
+  }
+
+  const torso = mk(new THREE.BoxGeometry(0.66, 0.62, 0.34), jersey);
+  torso.position.y = 1.12;
+  const belt = mk(new THREE.BoxGeometry(0.68, 0.07, 0.35), trim);
+  belt.position.y = 0.86;
+  const band = mk(new THREE.BoxGeometry(0.66, 0.09, 0.02), M(t.stripe));
+  band.position.set(0, 1.28, -0.175);
+  root.add(torso, belt, band);
+
+  for (const sx of [-0.42, 0.42]) {
+    const arm = mk(new THREE.BoxGeometry(0.2, 0.55, 0.2), sleeve);
+    arm.position.set(sx, 1.1, -0.1);
+    arm.rotation.x = -0.5;
+    root.add(arm);
+  }
+  const catchGlove = mk(new THREE.BoxGeometry(0.24, 0.22, 0.24), pads);
+  catchGlove.position.set(-0.46, 1.35, -0.3);
+  const blocker = mk(new THREE.BoxGeometry(0.22, 0.2, 0.26), pads);
+  blocker.position.set(0.44, 0.92, -0.45);
+  root.add(catchGlove, blocker);
+
+  const head = mk(new THREE.SphereGeometry(0.16, 16, 12), skin);
+  head.position.y = 1.66;
+  const helmet = mk(new THREE.SphereGeometry(0.18, 16, 12), jersey);
+  helmet.position.y = 1.72;
+  const mask = mk(new THREE.BoxGeometry(0.26, 0.14, 0.05), trim);
+  mask.position.set(0, 1.62, -0.17);
+  root.add(head, helmet, mask);
+
+  // Goalie stick lies on the ice in front of the pads
+  const stick = new THREE.Group();
+  const shaft = mk(new THREE.BoxGeometry(0.05, 0.05, 1.5), wood);
+  shaft.position.set(0.3, 0.03, -0.75);
+  const blade = mk(new THREE.BoxGeometry(0.06, 0.22, 0.45), wood);
+  blade.position.set(0.3, 0.11, -1.5);
+  stick.add(shaft, blade);
+  g.add(stick);
+
+  g.userData = { root, legs };
+  return g;
+}
+
 function buildPuck() {
   puck.mesh = mk(new THREE.CylinderGeometry(0.2, 0.2, 0.05, 20), M(0x0a0a0a, { roughness: 0.3 }));
   puck.mesh.visible = false;
@@ -424,8 +515,9 @@ function makeEntity(team, role, opts = {}) {
     decideT: 2,
     stride: 0,
     saveP: opts.saveP ?? 0.7,
+    drop: 0,          // goalie butterfly amount, 0 = standing, 1 = full butterfly
     ...skillOf(!!opts.human),
-    mesh: buildSkaterMesh(team, !!opts.goalie),
+    mesh: opts.goalie ? buildGoalieMesh(team) : buildSkaterMesh(team, false),
   };
   s.mesh.visible = !s.human; // the human sees through their own eyes
   scene.add(s.mesh);
@@ -564,6 +656,10 @@ function updateGoalie(g, dt) {
   g.h = att > 0 ? 0 : Math.PI;
   const tz = clamp(puck.z * 0.5, -1.4, 1.4);
   g.z += clamp(tz - g.z, -4.5 * dt, 4.5 * dt);
+  // Butterfly: drop to the ice as the puck nears the crease
+  const gap = Math.abs(puck.x - g.x);
+  const want = gap < 12 ? clamp((12 - gap) / 6, 0, 1) : 0;
+  g.drop = (g.drop || 0) + clamp(want - (g.drop || 0), -4 * dt, 4 * dt);
 }
 
 function updatePartner(s, dt) {
@@ -1207,23 +1303,49 @@ function bindInput() {
 }
 
 /* ---------------- Main loop ---------------- */
-function syncMeshes(dt) {
-  for (const s of [...skaters, ...goalies]) {
-    const sp = Math.hypot(s.vx, s.vz);
-    s.stride = (s.stride || 0) + sp * dt * 2.2;
-    s.mesh.position.set(s.x, 0, s.z);
-    // Lean into lateral motion (carving) and swing legs while skating
-    s.mesh.rotation.set(0, faceRot(s.h), clamp(-(s.vs || 0) * 0.03, -0.3, 0.3));
-    const legs = s.mesh.userData.legs.children;
-    const swing = Math.sin(s.stride) * Math.min(1, sp / 4) * 0.4;
-    legs[0].rotation.x = swing;
-    legs[1].rotation.x = -swing;
-  }
+// Skating animation: the faster a skater goes, the wider each leg swings, so
+// strides get longer as speed builds. Standing still gives short, flat legs.
+function animateSkater(s) {
+  const sp = Math.hypot(s.vx, s.vz);
+  const speedFrac = clamp(sp / 12, 0, 1);
+  const moving = clamp((sp - 0.5) / 4, 0, 1);
+  const amp = moving * (0.12 + 0.4 * speedFrac); // swing in radians = stride length
+  s.phase = (s.phase || 0) + frameDt * (3 + 3 * speedFrac) * moving;
+  s.amp = amp;
+  const swing = Math.sin(s.phase) * amp;
+  const [left, right] = s.mesh.userData.legs;
+  left.rotation.x = swing;
+  right.rotation.x = -swing;
+  // Lower the body as the stride opens so the blades stay on the ice
+  s.mesh.position.set(s.x, -(1 - Math.cos(amp)) * 0.86, s.z);
+  // Lean into lateral motion (carving)
+  s.mesh.rotation.set(0, faceRot(s.h), clamp(-(s.vs || 0) * 0.03, -0.3, 0.3));
+}
+
+// Goalie pose: pads fan out flat and the upper body drops as the puck gets close
+function animateGoalie(g) {
+  const { root, legs } = g.mesh.userData;
+  const d = g.drop || 0;
+  g.mesh.position.set(g.x, 0, g.z);
+  g.mesh.rotation.set(0, faceRot(g.h), 0);
+  root.position.y = -0.45 * d;
+  legs[0].rotation.z = -1.45 * d;
+  legs[1].rotation.z = 1.45 * d;
+}
+
+function syncMeshes() {
+  for (const s of skaters) animateSkater(s);
+  for (const g of goalies) animateGoalie(g);
   puck.mesh.position.set(puck.x, puck.y + 0.025, puck.z);
   const sp = Math.hypot(me.vx, me.vz);
-  const bob = Math.abs(Math.sin(me.stride || 0)) * 0.025 * Math.min(1, sp / 4);
+  const phase = me.phase || 0;
+  const bob = Math.abs(Math.sin(phase * 2)) * 0.03 * clamp(sp / 12, 0, 1);
   camera.position.set(me.x, EYE_HEIGHT + bob, me.z);
   camera.rotation.set(pitch, faceRot(me.h), clamp((me.vs || 0) * 0.006, -0.06, 0.06));
+  // First-person skates step forward and back with each stride
+  const swing = Math.sin(phase) * (me.amp || 0) * 0.8;
+  fpSkates[0].position.z = -0.55 - swing;
+  fpSkates[1].position.z = -0.55 + swing;
 }
 
 function simulate(dt) {
@@ -1266,7 +1388,8 @@ function loop(now) {
     if (bannerT <= 0) $('banner').classList.add('hidden');
   }
   if (running && !paused) simulate(dt);
-  syncMeshes(dt);
+  frameDt = dt;
+  syncMeshes();
   updateCrowd(now / 1000, dt);
   renderer.render(scene, camera);
   requestAnimationFrame(loop);
@@ -1327,13 +1450,17 @@ function buildCrowd() {
   updateCrowd(0, 0);
 }
 
+let crowdIdleDone = false;
 function updateCrowd(t, dt) {
   const { bodies, heads, people } = crowd;
   if (!bodies || !bodies.visible) return;
   crowd.cheer = Math.max(0, crowd.cheer - dt);
   const cheering = crowd.cheer > 0;
-  const amp = cheering ? 0.16 : 0.02;
-  const rate = cheering ? 10 : 2.5;
+  // Idle fans are static: rewrite their matrices once, not every frame
+  if (!cheering && crowdIdleDone) return;
+  crowdIdleDone = !cheering;
+  const amp = cheering ? 0.16 : 0.0;
+  const rate = cheering ? 10 : 0;
   people.forEach((p, i) => {
     const bob = Math.abs(Math.sin(t * rate + p.phase)) * amp;
     _pos.set(p.x, p.y + 0.35 + bob, p.z);
