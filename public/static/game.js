@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 // Resolved through the import map in the page <head> (see src/renderer.tsx)
+import { buildArena, roundedHalf } from './arena.js?v=10';
 
 /* ======================================================================
    First-person hockey
@@ -8,10 +9,13 @@ import * as THREE from 'three';
    ====================================================================== */
 
 /* ---------------- Constants ---------------- */
-const RINK = { hx: 30.5, hz: 13, goalX: 28.5, mouth: 1.1 };
-const WALL_Z = 12.75;        // puck boards
-const PLAYER_X = 27.6;       // skaters stay in front of the net
-const PLAYER_Z = 12.6;
+// Full-size sheet with rounded corners: 76 m x 34 m (an NHL rink is 61 x 26).
+// goalX is the goal line, 4 m out from the end boards so skaters can go behind the net.
+const RINK = { hx: 38, hz: 17, r: 9, goalX: 34, mouth: 1.1, blueX: 13 };
+const NET_DEPTH = 1.15;
+const BOARD_PAD_PUCK = 0.25;
+const BOARD_PAD_SKATER = 0.5;
+const NET_CLEAR = 0.9;          // how close a skater may get to the net frame
 const EYE_HEIGHT = 1.6;
 const ICE_FRICTION = 0.45;   // puck slide decay (higher = stops sooner)
 // Skating physics: thrust pushes along the heading, glide keeps forward speed
@@ -34,18 +38,18 @@ const SKATE = {
 const AI_SKATE = { maxFwd: 13, thrust: 10, turnRate: 6, speedMul: 1.4 };
 // Puck physics: gravity pulls lifted shots down, bounces lose energy on the ice
 const PUCK = { gravity: 9.8, bounce: 0.4, airDrag: 0.05 };
-const GOALIE_X = 27.2;
+const GOALIE_X = RINK.goalX - 1.3;
 const PERIOD_LENGTH = 120;
 const PERIOD_COUNT = 3;
-const PRACTICE_START = { x: -10, z: 0 };
-const PARTNER_SPOT = { x: 12, z: -4 };
-const CONES = [[-16, -7], [-16, 7], [-6, 7], [-6, -7], [4, -7], [4, 7]];
+const PRACTICE_START = { x: -14, z: 0 };
+const PARTNER_SPOT = { x: 16, z: -5 };
+const CONES = [[-21, -9], [-21, 9], [-9, 9], [-9, -9], [4, -9], [4, 9]];
 const TEAMS = {
   home: { name: 'CARDINALS', jersey: 0xc8102e, sleeve: 0xc8102e, stripe: 0xffffff, trim: 0xffffff, pants: 0xe5e7eb, attack: 1 },
   away: { name: 'ST. BONAVENTURE', jersey: 0xf2b705, sleeve: 0x0b6e3a, stripe: 0x0b6e3a, trim: 0x0b6e3a, pants: 0x0b5d34, attack: -1 },
 };
 // Formation spots: [forward offset toward attacking net, z]
-const SPOTS = { C: [-0.6, 0], W1: [3.5, 6], W2: [3.5, -6], D1: [-9, 4.5], D2: [-9, -4.5] };
+const SPOTS = { C: [-0.6, 0], W1: [4.5, 8], W2: [4.5, -8], D1: [-11, 6], D2: [-11, -6] };
 
 /* ---------------- Helpers ---------------- */
 const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
@@ -152,7 +156,7 @@ function addBox(w, h, d, color, x, y, z) {
   return m;
 }
 function flat(geo, color, x, z) {
-  const m = new THREE.Mesh(geo, new THREE.MeshBasicMaterial({ color }));
+  const m = new THREE.Mesh(geo, new THREE.MeshBasicMaterial({ color, polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -2 }));
   m.rotation.x = -Math.PI / 2;
   m.position.set(x, 0.012, z);
   scene.add(m);
@@ -224,67 +228,56 @@ function initThree() {
   }
 }
 
+let arena = null;
+
 function buildRink() {
-  addBox(160, 0.2, 100, 0x0f1624, 0, -0.12, 0); // floor under everything
+  arena = buildArena(scene, RINK, { aniso: renderer.capabilities.getMaxAnisotropy() });
 
-  const ice = new THREE.Mesh(
-    new THREE.PlaneGeometry(RINK.hx * 2, RINK.hz * 2),
-    M(0xe6f3fb, { roughness: 0.18 })
-  );
-  ice.rotation.x = -Math.PI / 2;
-  ice.receiveShadow = true;
-  scene.add(ice);
-
-  // Lines and markings
-  stripe(0.4, RINK.hz * 2, 0xc8102e, 0, 0);
-  stripe(0.3, RINK.hz * 2, 0x1d4ed8, -10, 0);
-  stripe(0.3, RINK.hz * 2, 0x1d4ed8, 10, 0);
-  stripe(0.12, RINK.hz * 2, 0xc8102e, -RINK.goalX, 0);
-  stripe(0.12, RINK.hz * 2, 0xc8102e, RINK.goalX, 0);
-  ring(4.5, 0x1d4ed8, 0, 0, 0.1);
-  dot(0.25, 0xc8102e, 0, 0);
+  // Lines and markings (all flat decals just above the ice)
+  const { hx, hz, r, goalX, blueX } = RINK;
+  const RED = 0xc8102e;
+  const BLUE = 0x1d4ed8;
+  const goalLineHalf = roundedHalf(goalX, hx, hz, r);
+  stripe(0.4, hz * 2, RED, 0, 0);                 // center red line
+  stripe(0.3, hz * 2, BLUE, -blueX, 0);
+  stripe(0.3, hz * 2, BLUE, blueX, 0);
+  stripe(0.14, goalLineHalf * 2, RED, -goalX, 0);
+  stripe(0.14, goalLineHalf * 2, RED, goalX, 0);
+  ring(5.5, BLUE, 0, 0, 0.12);
+  dot(0.3, BLUE, 0, 0);
   // Cardinal logo at center ice
   const centerLogo = new THREE.Mesh(
-    new THREE.PlaneGeometry(3.2, 3.2),
-    new THREE.MeshBasicMaterial({ map: cardinalTexture(), transparent: true, depthWrite: false })
+    new THREE.PlaneGeometry(4.6, 4.6),
+    new THREE.MeshBasicMaterial({ map: cardinalTexture(), transparent: true, depthWrite: false, polygonOffset: true, polygonOffsetFactor: -3, polygonOffsetUnits: -3 })
   );
   centerLogo.rotation.x = -Math.PI / 2;
   centerLogo.position.set(0, 0.016, 0);
   scene.add(centerLogo);
   for (const sx of [-1, 1]) {
     for (const sz of [-1, 1]) {
-      ring(0.9, 0xc8102e, sx * 20, sz * 6.5, 0.08);
-      dot(0.2, 0xc8102e, sx * 20, sz * 6.5);
+      // end-zone faceoff circles and hash marks
+      const fx = sx * (goalX - 9);
+      const fz = sz * 8.5;
+      ring(5.5, RED, fx, fz, 0.1);
+      dot(0.6, RED, fx, fz);
+      for (const hz2 of [-1, 1]) {
+        stripe(0.1, 0.6, RED, fx - 1.0, fz + hz2 * 5.5);
+        stripe(0.1, 0.6, RED, fx + 1.0, fz + hz2 * 5.5);
+      }
+      // neutral-zone faceoff dots
+      dot(0.35, RED, sx * (blueX - 3), sz * 8.5);
     }
+    // goal crease: blue half-disc in front of each net
+    const crease = new THREE.Mesh(
+      new THREE.CircleGeometry(1.9, 28, sx > 0 ? Math.PI / 2 : -Math.PI / 2, Math.PI),
+      new THREE.MeshBasicMaterial({ color: 0x7fb6ff, transparent: true, opacity: 0.55, depthWrite: false, polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -2 })
+    );
+    // CircleGeometry lies in the XY plane; after the flip, +Y becomes -Z, so rotate to face -/+ x
+    crease.rotation.x = -Math.PI / 2;
+    crease.position.set(sx * goalX, 0.014, 0);
+    crease.rotation.z = 0;
+    scene.add(crease);
   }
-
-  // Boards with red rail
-  const BH = 1.15;
-  const bc = 0xe5e7eb;
-  addBox(RINK.hx * 2 + 0.6, BH, 0.3, bc, 0, BH / 2, RINK.hz + 0.15);
-  addBox(RINK.hx * 2 + 0.6, BH, 0.3, bc, 0, BH / 2, -(RINK.hz + 0.15));
-  addBox(0.3, BH, RINK.hz * 2 + 0.6, bc, RINK.hx + 0.15, BH / 2, 0);
-  addBox(0.3, BH, RINK.hz * 2 + 0.6, bc, -(RINK.hx + 0.15), BH / 2, 0);
-  addBox(RINK.hx * 2 + 0.6, 0.1, 0.34, 0xc8102e, 0, BH + 0.05, RINK.hz + 0.15);
-  addBox(RINK.hx * 2 + 0.6, 0.1, 0.34, 0xc8102e, 0, BH + 0.05, -(RINK.hz + 0.15));
-  addBox(0.34, 0.1, RINK.hz * 2 + 0.6, 0xc8102e, RINK.hx + 0.15, BH + 0.05, 0);
-  addBox(0.34, 0.1, RINK.hz * 2 + 0.6, 0xc8102e, -(RINK.hx + 0.15), BH + 0.05, 0);
-
-  // Glass above the boards
-  const glassMat = new THREE.MeshStandardMaterial({
-    color: 0xbfe6ff, transparent: true, opacity: 0.14, roughness: 0.05,
-    side: THREE.DoubleSide, depthWrite: false,
-  });
-  const glass = (w, x, z, rotY) => {
-    const m = new THREE.Mesh(new THREE.PlaneGeometry(w, 1.0), glassMat);
-    m.position.set(x, BH + 0.5, z);
-    m.rotation.y = rotY;
-    scene.add(m);
-  };
-  glass(RINK.hx * 2, 0, RINK.hz + 0.32, 0);
-  glass(RINK.hx * 2, 0, -(RINK.hz + 0.32), 0);
-  glass(RINK.hz * 2, RINK.hx + 0.32, 0, Math.PI / 2);
-  glass(RINK.hz * 2, -(RINK.hx + 0.32), 0, Math.PI / 2);
 
   buildGoal(1);
   buildGoal(-1);
@@ -303,25 +296,11 @@ function buildGoal(sx) {
   bar.position.set(x, 1.2, 0);
   scene.add(bar);
   const net = new THREE.Mesh(
-    new THREE.BoxGeometry(1.1, 1.2, RINK.mouth * 2, 6, 4, 8),
+    new THREE.BoxGeometry(NET_DEPTH, 1.2, RINK.mouth * 2, 6, 4, 8),
     new THREE.MeshBasicMaterial({ color: 0xffffff, wireframe: true, transparent: true, opacity: 0.45 })
   );
-  net.position.set(x + sx * 0.55, 0.6, 0);
+  net.position.set(x + sx * NET_DEPTH / 2, 0.6, 0);
   scene.add(net);
-}
-
-function buildStands() {
-  const palette = [0x334155, 0x1e3a8a, 0x7f1d1d, 0x475569, 0x854d0e];
-  for (let row = 0; row < 4; row++) {
-    const h = 0.8 + row * 0.9;
-    const zOff = RINK.hz + 3 + row * 1.8;
-    const xOff = RINK.hx + 3 + row * 1.8;
-    const c = palette[row % palette.length];
-    addBox(110, h, 1.6, c, 0, h / 2, zOff);
-    addBox(110, h, 1.6, c, 0, h / 2, -zOff);
-    addBox(1.6, h, 40, c, xOff, h / 2, 0);
-    addBox(1.6, h, 40, c, -xOff, h / 2, 0);
-  }
 }
 
 function buildCones() {
@@ -585,12 +564,77 @@ function faceoff() {
 }
 
 /* ---------------- Movement ---------------- */
+// Signed distance to the rounded-rectangle boards (negative = inside the rink)
+// plus the outward normal at the nearest wall.
+function rinkEdge(x, z) {
+  const bx = RINK.hx - RINK.r;
+  const bz = RINK.hz - RINK.r;
+  const sx = x < 0 ? -1 : 1;
+  const sz = z < 0 ? -1 : 1;
+  const qx = Math.abs(x) - bx;
+  const qz = Math.abs(z) - bz;
+  if (qx > 0 && qz > 0) {
+    const l = Math.hypot(qx, qz) || 1;
+    return { d: l - RINK.r, nx: (sx * qx) / l, nz: (sz * qz) / l };
+  }
+  if (qx > qz) return { d: qx - RINK.r, nx: sx, nz: 0 };
+  return { d: qz - RINK.r, nx: 0, nz: sz };
+}
+
+// Pull a point back inside the boards (keeping `pad` metres clear). Returns the
+// wall normal if it had to move, otherwise null.
+function constrainToRink(o, pad) {
+  const e = rinkEdge(o.x, o.z);
+  if (e.d <= -pad) return null;
+  const over = e.d + pad;
+  o.x -= e.nx * over;
+  o.z -= e.nz * over;
+  return e;
+}
+
+// The net is a solid box behind each goal line. Push a point out of it (plus a
+// margin) and return the normal pointing away from the net.
+function pushOutOfNet(o, margin) {
+  for (const s of [-1, 1]) {
+    const ax = o.x * s;
+    const x0 = RINK.goalX - 0.3 - margin;
+    const x1 = RINK.goalX + NET_DEPTH + margin;
+    const zz = RINK.mouth + 0.15 + margin;
+    if (ax > x0 && ax < x1 && Math.abs(o.z) < zz) {
+      const pxl = ax - x0;
+      const pxr = x1 - ax;
+      const pz = zz - Math.abs(o.z);
+      if (pxl <= pxr && pxl <= pz) { o.x -= s * pxl; return { nx: -s, nz: 0 }; }
+      if (pxr <= pz) { o.x += s * pxr; return { nx: s, nz: 0 }; }
+      const sz = o.z < 0 ? -1 : 1;
+      o.z += sz * pz;
+      return { nx: 0, nz: sz };
+    }
+  }
+  return null;
+}
+
+// Remove the part of a velocity that points into a surface
+function slideAlong(o, nx, nz) {
+  const vn = o.vx * nx + o.vz * nz;
+  if (vn < 0 && nx !== 0 || vn < 0 && nz !== 0) {
+    // normal here points away from the surface, so vn < 0 means moving into it
+    o.vx -= vn * nx;
+    o.vz -= vn * nz;
+  }
+}
+
 function moveBody(s, dt) {
   s.x += s.vx * dt;
   s.z += s.vz * dt;
-  if (s.x > PLAYER_X) { s.x = PLAYER_X; s.vx = 0; }
-  else if (s.x < -PLAYER_X) { s.x = -PLAYER_X; s.vx = 0; }
-  if (Math.abs(s.z) > PLAYER_Z) { s.z = Math.sign(s.z) * PLAYER_Z; s.vz = 0; }
+  const wall = constrainToRink(s, BOARD_PAD_SKATER);
+  if (wall) {
+    // wall normal points outward; velocity into the wall has vn > 0
+    const vn = s.vx * wall.nx + s.vz * wall.nz;
+    if (vn > 0) { s.vx -= vn * wall.nx; s.vz -= vn * wall.nz; }
+  }
+  const net = pushOutOfNet(s, NET_CLEAR);
+  if (net) slideAlong(s, net.nx, net.nz);
 }
 
 // Shared skating physics for every skater (human, AI, partner).
@@ -847,13 +891,13 @@ function pokeCheck() {
 function tryShoot(s) {
   const att = TEAMS[s.team].attack;
   const gx = att * RINK.goalX;
-  if (Math.hypot(gx - s.x, s.z) > 19) return false;
+  if (Math.hypot(gx - s.x, s.z) > 24) return false;
   if (Math.random() < 0.35 && s.carryT < 3.5) return false;
   const tz = rand(-0.9, 0.9);
   const dx = gx - s.x;
   const dz = tz - s.z;
   const d = Math.hypot(dx, dz) || 1;
-  shootAt(s, dx / d, dz / d, rand(0.6, 1), d > 12 && Math.random() < 0.4 ? 1 : 0);
+  shootAt(s, dx / d, dz / d, rand(0.6, 1), d > 14 && Math.random() < 0.4 ? 1 : 0);
   return true;
 }
 
@@ -864,7 +908,7 @@ function tryPass(s) {
   for (const m of skaters) {
     if (m === s || m.team !== s.team) continue;
     const d = dist(m, s);
-    if (d < 4 || d > 26) continue;
+    if (d < 4 || d > 32) continue;
     const open = Math.min(nearestEnemyDist(m), 7);
     const score = (m.x - s.x) * att * 0.6 + open - d * 0.08 + rand(0, 2);
     if (score > bestScore) { bestScore = score; best = m; }
@@ -901,12 +945,15 @@ function updatePuck(dt) {
     const f = dirOf(c.h);
     puck.x = c.x + f.x * 0.85;
     puck.z = c.z + f.z * 0.85;
+    constrainToRink(puck, BOARD_PAD_PUCK);
+    pushOutOfNet(puck, 0);
     puck.vx = c.vx;
     puck.vz = c.vz;
     puck.y = 0;
     puck.vy = 0;
     return;
   }
+  if (game.phase === 'goal') return; // puck rests in the net until the next faceoff
 
   // Vertical motion: lifted shots arc up, fall with gravity, and bounce on the ice
   if (puck.y > 0 || puck.vy > 0) {
@@ -922,21 +969,42 @@ function updatePuck(dt) {
   const k = Math.exp(-(puck.y > 0.05 ? PUCK.airDrag : ICE_FRICTION) * dt);
   puck.vx *= k;
   puck.vz *= k;
+  const px0 = puck.x;
+  const pz0 = puck.z;
   puck.x += puck.vx * dt;
   puck.z += puck.vz * dt;
 
-  if (Math.abs(puck.z) > WALL_Z) {
-    puck.z = Math.sign(puck.z) * WALL_Z;
-    puck.vz *= -0.6;
-  }
-  if (Math.abs(puck.x) > RINK.goalX) {
-    // Under the crossbar only: a puck flying high over the net is not a goal
-    if (Math.abs(puck.z) < RINK.mouth && puck.y < 1.1) {
-      onGoal(puck.x > 0 ? 'home' : 'away');
+  // A goal only counts when the puck crosses the goal line from the front,
+  // between the posts and under the crossbar. Flying over the net is no goal.
+  for (const sx of [-1, 1]) {
+    const gl = sx * RINK.goalX;
+    const crossed = sx > 0 ? px0 <= gl && puck.x > gl : px0 >= gl && puck.x < gl;
+    if (!crossed) continue;
+    const t = (gl - px0) / (puck.x - px0);
+    const zc = pz0 + (puck.z - pz0) * t;
+    if (Math.abs(zc) < RINK.mouth && puck.y < 1.1) {
+      onGoal(sx > 0 ? 'home' : 'away');
       return;
     }
-    puck.x = Math.sign(puck.x) * RINK.goalX;
-    puck.vx *= -0.5;
+  }
+
+  // The net frame is solid from the back and sides
+  if (puck.y < 1.2) {
+    const hit = pushOutOfNet(puck, 0);
+    if (hit) {
+      const vn = puck.vx * hit.nx + puck.vz * hit.nz;
+      if (vn < 0) { puck.vx -= 1.3 * vn * hit.nx; puck.vz -= 1.3 * vn * hit.nz; }
+    }
+  }
+
+  // Boards, including the rounded corners: bounce with some energy loss
+  const wall = constrainToRink(puck, BOARD_PAD_PUCK);
+  if (wall) {
+    const vn = puck.vx * wall.nx + puck.vz * wall.nz;
+    if (vn > 0) {
+      puck.vx -= 1.55 * vn * wall.nx;
+      puck.vz -= 1.55 * vn * wall.nz;
+    }
   }
 
   // Goalie saves: roll once per approach
@@ -1205,7 +1273,14 @@ function renderHUD() {
     $('hud-away-score').textContent = game.score.away;
     $('hud-clock').textContent = formatClock(game.clock);
     $('hud-period').textContent = `P${game.period}`;
+    if (arena) {
+      arena.scoreboard.set({
+        home: game.score.home, away: game.score.away,
+        clock: formatClock(game.clock), period: `P${game.period}`, label: 'PERIOD',
+      });
+    }
   } else {
+    if (arena) arena.scoreboard.set({ home: 0, away: 0, clock: '--:--', period: 'PR', label: 'PRACTICE' });
     renderChecklist();
   }
 }
@@ -1390,7 +1465,12 @@ function loop(now) {
   if (running && !paused) simulate(dt);
   frameDt = dt;
   syncMeshes();
+  if (debugCam) {
+    camera.position.set(debugCam.x, debugCam.y, debugCam.z);
+    camera.rotation.set(debugCam.pitch, debugCam.yaw, 0);
+  }
   updateCrowd(now / 1000, dt);
+  if (arena) arena.update(now / 1000);
   renderer.render(scene, camera);
   requestAnimationFrame(loop);
 }
@@ -1411,24 +1491,21 @@ const _quat = new THREE.Quaternion();
 const _scale = new THREE.Vector3(1, 1, 1);
 
 function buildCrowd() {
+  // Fans sit in the arena's seats and face the ice (most seats are filled;
+  // the upper bowl is a little emptier, like a real weeknight game)
   const spots = [];
-  for (let row = 0; row < 4; row++) {
-    const top = 0.8 + row * 0.9;
-    const zOff = RINK.hz + 3 + row * 1.8;
-    const xOff = RINK.hx + 3 + row * 1.8;
-    for (let x = -54; x <= 54; x += 0.95) {
-      for (const sz of [-1, 1]) {
-        if (Math.random() < 0.8) spots.push({ x: x + rand(-0.3, 0.3), y: top, z: sz * (zOff + rand(-0.3, 0.3)) });
-      }
-    }
-    for (let z = -19; z <= 19; z += 0.95) {
-      for (const sx of [-1, 1]) {
-        if (Math.random() < 0.8) spots.push({ x: sx * (xOff + rand(-0.3, 0.3)), y: top, z: z + rand(-0.3, 0.3) });
-      }
+  for (const st of arena.seats) {
+    if (Math.random() < (st.upper ? 0.62 : 0.88)) {
+      spots.push({
+        x: st.x - st.nx * 0.02,
+        y: st.y,
+        z: st.z - st.nz * 0.02,
+        ry: st.ry,
+      });
     }
   }
   const bodies = new THREE.InstancedMesh(
-    new THREE.BoxGeometry(0.42, 0.7, 0.3),
+    new THREE.BoxGeometry(0.42, 0.62, 0.28),
     new THREE.MeshStandardMaterial({ roughness: 0.8 }),
     spots.length
   );
@@ -1440,6 +1517,7 @@ function buildCrowd() {
   const col = new THREE.Color();
   spots.forEach((p, i) => {
     p.phase = Math.random() * Math.PI * 2;
+    p.q = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 1, 0), p.ry);
     bodies.setColorAt(i, col.setHex(pick(CROWD_SHIRTS)));
     heads.setColorAt(i, col.setHex(pick(CROWD_SKIN)));
   });
@@ -1463,10 +1541,10 @@ function updateCrowd(t, dt) {
   const rate = cheering ? 10 : 0;
   people.forEach((p, i) => {
     const bob = Math.abs(Math.sin(t * rate + p.phase)) * amp;
-    _pos.set(p.x, p.y + 0.35 + bob, p.z);
-    bodies.setMatrixAt(i, _m.compose(_pos, _quat, _scale));
-    _pos.y = p.y + 0.82 + bob;
-    heads.setMatrixAt(i, _m.compose(_pos, _quat, _scale));
+    _pos.set(p.x, p.y + 0.55 + bob, p.z);
+    bodies.setMatrixAt(i, _m.compose(_pos, p.q, _scale));
+    _pos.y = p.y + 1.02 + bob;
+    heads.setMatrixAt(i, _m.compose(_pos, p.q, _scale));
   });
   bodies.instanceMatrix.needsUpdate = true;
   heads.instanceMatrix.needsUpdate = true;
@@ -1487,11 +1565,11 @@ const INTRO_HTML = `
 function init() {
   initThree();
   buildRink();
-  buildStands();
   buildCrowd();
   buildCones();
   buildPuck();
   buildRoster('practice');
+  try { arena.bakeReflection(renderer); } catch (err) { console.warn('ice reflection skipped', err); }
   bindInput();
   window.addEventListener('resize', onResize);
   showOverlay('Hockey: First Person', INTRO_HTML, 'Start Practice', startPractice);
@@ -1499,6 +1577,14 @@ function init() {
 }
 
 // Exposed for automated browser tests (start a game without playing practice)
-window.hockey = { startGame, startPractice };
+let debugCam = null;
+window.hockey = {
+  startGame,
+  startPractice,
+  // free camera for screenshots: hockey.cam(x, y, z, yawDeg, pitchDeg) or hockey.cam(null)
+  cam: (x, y, z, yaw = 0, pitch = 0) => {
+    debugCam = x === null ? null : { x, y, z, yaw: (yaw * Math.PI) / 180, pitch: (pitch * Math.PI) / 180 };
+  },
+};
 
 init();
