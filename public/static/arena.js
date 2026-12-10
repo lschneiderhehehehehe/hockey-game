@@ -73,7 +73,7 @@ class Acc {
 
   // A and B are loops of equal length. uvf(s, p, isB) returns [u, v].
   // hint is the direction the visible face should point at the first segment.
-  strip(A, B, uvf, hint) {
+  strip(A, B, uvf, hint, skip) {
     const n = A.length;
     const S = [0];
     for (let i = 1; i < n; i++) S.push(S[i - 1] + Math.hypot(A[i].x - A[i - 1].x, A[i].z - A[i - 1].z));
@@ -98,6 +98,7 @@ class Acc {
       }
     }
     for (let i = 0; i < n - 1; i++) {
+      if (skip && skip(A[i], A[i + 1])) continue;
       const a0 = base + 2 * i;
       const b0 = a0 + 1;
       const a1 = a0 + 2;
@@ -405,9 +406,26 @@ export function buildArena(scene, RINK, opts = {}) {
   const IN = new THREE.Vector3(-1, 0, 0);
   const OUT = new THREE.Vector3(1, 0, 0);
 
-  const TB = { nx: 48, nz: 16, na: 20 };   // boards and glass
-  const TS = { nx: 40, nz: 12, na: 18 };   // seating
+  const TB = { nx: 58, nz: 16, na: 20 };   // boards and glass (1 m grid on the straights)
+  const TS = { nx: 58, nz: 12, na: 18 };   // seating
   const TW = { nx: 40, nz: 24, na: 28 };   // walls (match the roof edge closely)
+
+  /* ---- Openings in the boards: team tunnels, bench gates, penalty box doors ---- */
+  const TUN_X = 24;
+  const TUN_HALF = 2;
+  const BENCH_X = 11;
+  const BENCH_HALF = 5;
+  const near = (p, c, h) => Math.abs(p.x - c) <= h + 1e-6;
+  const inTunnel = (p) => p.z < 0 && near(p, -TUN_X, TUN_HALF) || p.z < 0 && near(p, TUN_X, TUN_HALF);
+  const blockedBoard = (p) =>
+    inTunnel(p) ||
+    (p.z > 0 && (near(p, -BENCH_X, 1) || near(p, BENCH_X, 1))) ||
+    (p.z < 0 && (near(p, -5, 1) || near(p, 5, 1)));
+  const blockedGlass = (p) =>
+    blockedBoard(p) || (p.z > 0 && (near(p, -BENCH_X, BENCH_HALF) || near(p, BENCH_X, BENCH_HALF)));
+  const skipBoard = (a, b) => blockedBoard(a) && blockedBoard(b);
+  const skipGlass = (a, b) => blockedGlass(a) && blockedGlass(b);
+  const skipTunnel = (a, b) => inTunnel(a) && inTunnel(b);
 
   /* ---- Floor ---- */
   const floor = new THREE.Mesh(new THREE.BoxGeometry(200, 0.2, 140), std(0x30353f, { roughness: 0.95 }));
@@ -446,15 +464,15 @@ export function buildArena(scene, RINK, opts = {}) {
   const REPS = 4;
   {
     const face = new Acc();
-    face.strip(L(0, 0, TB), L(0, BH, TB), (s, p, isB) => [(s / perim) * REPS, isB ? 1 : 0], IN);
+    face.strip(L(0, 0, TB), L(0, BH, TB), (s, p, isB) => [(s / perim) * REPS, isB ? 1 : 0], IN, skipBoard);
     group.add(face.mesh(std(0xffffff, { map: boardTex, roughness: 0.5 }), { cast: true }));
 
     const outer = new Acc();
-    outer.strip(L(0.25, 0, TB), L(0.25, BH, TB), (s, p, isB) => [s / 4, isB ? 1 : 0], OUT);
+    outer.strip(L(0.25, 0, TB), L(0.25, BH, TB), (s, p, isB) => [s / 4, isB ? 1 : 0], OUT, skipBoard);
     group.add(outer.mesh(std(0xd9dde3), { cast: true }));
 
     const cap = new Acc();
-    cap.strip(L(0, BH, TB), L(0.25, BH, TB), (s, p, isB) => [s / 4, isB ? 1 : 0], UP);
+    cap.strip(L(0, BH, TB), L(0.25, BH, TB), (s, p, isB) => [s / 4, isB ? 1 : 0], UP, skipBoard);
     group.add(cap.mesh(std(0xc8102e, { roughness: 0.4 }), { cast: true }));
   }
   {
@@ -463,13 +481,13 @@ export function buildArena(scene, RINK, opts = {}) {
       side: THREE.DoubleSide, depthWrite: false,
     });
     const glass = new Acc();
-    glass.strip(L(0.12, BH, TB), L(0.12, BH + GH, TB), (s, p, isB) => [s, isB ? 1 : 0], IN);
+    glass.strip(L(0.12, BH, TB), L(0.12, BH + GH, TB), (s, p, isB) => [s, isB ? 1 : 0], IN, skipGlass);
     const gm = glass.mesh(glassMat, { receive: false });
     gm.renderOrder = 2;
     group.add(gm);
 
     const rail = new Acc();
-    rail.strip(L(0.04, BH + GH, TB), L(0.22, BH + GH, TB), (s, p, isB) => [s, isB ? 1 : 0], UP);
+    rail.strip(L(0.04, BH + GH, TB), L(0.22, BH + GH, TB), (s, p, isB) => [s, isB ? 1 : 0], UP, skipGlass);
     group.add(rail.mesh(std(0x2b313b, { metalness: 0.5, roughness: 0.4 }), { cast: false }));
 
     // Protective netting above the end glass (fades out along the sides)
@@ -490,35 +508,127 @@ export function buildArena(scene, RINK, opts = {}) {
 
     // Steel stanchions between glass panels
     const sp = topoFor(hx, hz, r, 0.1, 2.4);
-    const posts = L(0.1, 0, sp).slice(0, -1);
+    const posts = L(0.1, 0, sp).slice(0, -1).filter((p) => !blockedGlass(p));
     const post = new THREE.InstancedMesh(new THREE.BoxGeometry(0.07, GH, 0.07), std(0x20242c, { metalness: 0.5 }), posts.length);
     const m4 = new THREE.Matrix4();
     posts.forEach((p, i) => post.setMatrixAt(i, m4.makeTranslation(p.x, BH + GH / 2, p.z)));
     group.add(post);
   }
 
-  /* ---- Team benches, penalty boxes and the scorer's table (+z side) ---- */
-  {
-    const wood = std(0x8a5a2b);
-    const dark = std(0x1f2937);
-    const box = (w, h, d, mat, x, y, z) => {
-      const m = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), mat);
-      m.position.set(x, y, z);
-      m.castShadow = true;
-      m.receiveShadow = true;
-      group.add(m);
-    };
-    const pen = hz + 0.9;
-    for (const [cx, w] of [[-12.5, 12], [12.5, 12], [-3.6, 3], [3.6, 3]]) {
-      box(w, 0.1, 2.0, std(0x2a2f38), cx, 0.05, pen + 0.9);       // platform
-      box(w, 0.1, 0.55, wood, cx, 0.5, pen + 1.45);               // bench seat
-      box(w, 1.5, 0.12, dark, cx, 0.8, pen + 2.1);                // back wall
-      box(0.12, 1.5, 2.0, dark, cx - w / 2, 0.8, pen + 1.1);      // side walls
-      box(0.12, 1.5, 2.0, dark, cx + w / 2, 0.8, pen + 1.1);
+  /* ---- Team tunnels, benches, penalty boxes and the scorer's table ---- */
+  const layout = { tunnels: {}, benches: {}, penalty: [], rinkZ: hz };
+  const put = (geo, m, x, y, z, o = {}) => {
+    const mm = new THREE.Mesh(geo, m);
+    mm.position.set(x, y, z);
+    mm.castShadow = o.cast !== false;
+    mm.receiveShadow = true;
+    if (o.ry) mm.rotation.y = o.ry;
+    group.add(mm);
+    return mm;
+  };
+  const bx = (w, h, d, m, x, y, z, o) => put(new THREE.BoxGeometry(w, h, d), m, x, y, z, o);
+  const white = std(0xf2f4f7, { roughness: 0.45 });
+  const navy = std(0x1b2740, { roughness: 0.6 });
+  const dark = std(0x1f2937, { roughness: 0.7 });
+  const rubber = std(0x22262d, { roughness: 0.95 });
+  const wood = std(0x9a6b3a, { roughness: 0.6 });
+  const lamp = new THREE.MeshBasicMaterial({ color: 0xfff4d6 });
+  const signTex = (title, sub, bg, fg) => canvasTex(512, 96, (g, w, h) => {
+    g.fillStyle = bg; g.fillRect(0, 0, w, h);
+    g.fillStyle = fg; g.textAlign = 'center'; g.textBaseline = 'middle';
+    let size = sub ? 52 : 60;
+    g.font = `bold ${size}px Arial`;
+    while (g.measureText(title).width > w - 30) { size -= 2; g.font = `bold ${size}px Arial`; }
+    g.fillText(title, w / 2, sub ? 38 : 50);
+    if (sub) { g.font = 'bold 26px Arial'; g.fillText(sub, w / 2, 76); }
+    g.fillStyle = fg; g.fillRect(0, h - 6, w, 6);
+  }, { aniso });
+  const sign = (tex, w, h, x, y, z, ry) => {
+    const m = new THREE.Mesh(new THREE.PlaneGeometry(w, h), new THREE.MeshBasicMaterial({ map: tex }));
+    m.position.set(x, y, z);
+    m.rotation.y = ry;
+    group.add(m);
+  };
+
+  // Player tunnel behind the boards on the far (-z) side. Rows of seats are removed
+  // here, so the tunnel runs 8 m back to where the stands start to climb.
+  const TUN_LEN = 8.05;
+  const buildTunnel = (cx, name, label, bg, fg) => {
+    const zIn = -(hz + 0.25);
+    const zEnd = zIn - TUN_LEN;
+    const zc = (zIn + zEnd) / 2 - 0.1;
+    const len = TUN_LEN + 0.3;
+    bx(2 * TUN_HALF, 0.04, len, rubber, cx, 0.01, zc, { cast: false });                 // floor mat
+    for (const sx of [-1, 1]) {
+      bx(0.2, 2.9, len, white, cx + sx * (TUN_HALF + 0.1), 1.45, zc);                    // side walls
+      bx(0.04, 0.12, len, std(0x1d4ed8), cx + sx * (TUN_HALF - 0.02), 1.0, zc, { cast: false });
+      bx(0.04, 0.4, len, std(0xc8102e), cx + sx * (TUN_HALF - 0.02), 0.25, zc, { cast: false });
     }
-    box(3.2, 0.95, 0.9, dark, 0, 0.5, hz + 1.9);                  // scorer's table
-    box(3.0, 0.04, 0.7, std(0xe5e7eb), 0, 0.99, hz + 1.9);
-  }
+    bx(2 * TUN_HALF + 0.4, 0.2, len, white, cx, 2.8, zc);                                 // ceiling
+    bx(2 * TUN_HALF + 0.4, 2.9, 0.2, navy, cx, 1.45, zEnd - 0.2);                         // back wall
+    for (const sx of [-0.9, 0.9]) bx(0.35, 0.04, len - 1.4, lamp, cx + sx, 2.69, zc, { cast: false });
+    // dark door at the back with a lit frame
+    bx(2.6, 2.3, 0.05, std(0x0a0d12), cx, 1.15, zEnd + 0.02, { cast: false });
+    bx(2.8, 0.1, 0.07, std(bg), cx, 2.35, zEnd + 0.03, { cast: false });
+    // header above the mouth, facing the ice
+    bx(2 * TUN_HALF + 0.6, 0.55, 0.3, white, cx, 3.2, -(hz + 0.15));
+    sign(signTex(label, 'ICE ENTRANCE / EXIT', bg, fg), 3.8, 0.55 * 0.9, cx, 3.2, -(hz - 0.0) + 0.01, 0);
+    // white door panels folded back at the mouth, as in a real arena
+    for (const sx of [-1, 1]) {
+      bx(0.12, 2.5, 1.4, white, cx + sx * (TUN_HALF + 0.55), 1.25, -(hz + 0.25) - 0.75, { cast: true });
+    }
+    // small exit sign inside the tunnel
+    const ex = new THREE.Mesh(new THREE.PlaneGeometry(0.9, 0.34), new THREE.MeshBasicMaterial({ map: exitTexture() }));
+    ex.position.set(cx, 2.35, zEnd + 0.7 - 0.0);
+    group.add(ex);
+    const pl = new THREE.PointLight(0xfff0d8, 1.1, 13, 1.6);
+    pl.position.set(cx, 2.4, zc + 0.5);
+    group.add(pl);
+    layout.tunnels[name] = {
+      x: cx, mouthZ: -(hz + 0.1), endZ: zEnd, queueZ: zEnd + 1.5, dirZ: 1,
+    };
+  };
+  buildTunnel(-TUN_X, 'home', 'CARDINALS', '#c8102e', '#ffffff');
+  buildTunnel(TUN_X, 'away', 'ST. BONAVENTURE', '#0b6e3a', '#f2b705');
+
+  // Team benches on the near (+z) side, open to the ice through a gate
+  const buildBench = (cx, name, label, bg, fg, trim) => {
+    const zi = hz + 0.25;
+    const zb = zi + 2.3;
+    bx(10.4, 0.06, 2.3, rubber, cx, 0.03, zi + 1.15, { cast: false });
+    bx(10.6, 1.45, 0.15, navy, cx, 0.78, zb + 0.07);                                      // back wall
+    bx(10.6, 0.08, 0.2, std(trim), cx, 1.54, zb + 0.07);
+    for (const sx of [-1, 1]) bx(0.12, 1.25, 2.3, navy, cx + sx * 5.25, 0.68, zi + 1.15);  // end walls
+    bx(9.6, 0.08, 0.5, wood, cx, 0.36, zb - 0.55);                                        // bench seat
+    bx(9.6, 0.5, 0.06, dark, cx, 0.68, zb - 0.28);                                        // bench back
+    for (const sx of [-4.6, -2, 2, 4.6]) bx(0.08, 0.32, 0.4, dark, cx + sx, 0.2, zb - 0.55);
+    sign(signTex(label, null, bg, fg), 3.4, 0.64, cx, 1.05, zb - 0.0, Math.PI);
+    // glass partitions on the open side, posts at the glass opening
+    for (const sx of [-1, 1]) bx(0.08, GH, 0.08, std(0x20242c, { metalness: 0.5 }), cx + sx * BENCH_HALF, BH + GH / 2, hz + 0.1);
+    layout.benches[name] = { cx, seatZ: zb - 0.55, y: 0.06, facing: -1, offsets: [-4.1, -3.0, -1.9, 1.9, 3.0, 4.1] };
+  };
+  buildBench(-BENCH_X, 'home', 'CARDINALS', '#c8102e', '#ffffff', 0xc8102e);
+  buildBench(BENCH_X, 'away', 'ST. BONAVENTURE', '#0b6e3a', '#f2b705', 0x0b6e3a);
+
+  // Penalty boxes (one per team) with the scorer's table between them, far (-z) side
+  const buildPenaltyBox = (cx) => {
+    const zi = -(hz + 0.25);
+    const zb = zi - 2.2;
+    bx(4.2, 0.06, 2.2, rubber, cx, 0.03, zi - 1.1, { cast: false });
+    bx(4.4, 1.35, 0.12, std(0x3b3f4a), cx, 0.72, zb - 0.06);
+    for (const sx of [-1, 1]) bx(0.1, 1.2, 2.2, std(0x3b3f4a), cx + sx * 2.15, 0.65, zi - 1.1);
+    bx(3.6, 0.08, 0.45, wood, cx, 0.46, zb + 0.5);
+    for (const sx of [-1.6, 1.6]) bx(0.08, 0.42, 0.35, dark, cx + sx, 0.25, zb + 0.5);
+    sign(signTex('PENALTY BOX', null, '#7f1d1d', '#ffffff'), 2.6, 0.5, cx, 1.05, zb + 0.01, 0);
+    layout.penalty.push({ x: cx, seatZ: zb + 0.5, y: 0.06, facing: 1 });
+  };
+  buildPenaltyBox(-5);
+  buildPenaltyBox(5);
+  bx(4.4, 0.95, 0.9, dark, 0, 0.5, -(hz + 1.45));                                        // scorer's table
+  bx(4.2, 0.04, 0.75, white, 0, 1.0, -(hz + 1.45));
+  for (const sx of [-1.4, 0, 1.4]) bx(0.5, 0.3, 0.04, std(0x0f172a), sx, 1.2, -(hz + 1.4), { cast: false });
+  for (const sx of [-1.4, 0, 1.4]) bx(0.5, 0.08, 0.5, dark, sx, 0.45, -(hz + 2.2));
+
 
   /* ---- Seating bowl ---- */
   const treadAcc = new Acc();
@@ -547,16 +657,19 @@ export function buildArena(scene, RINK, opts = {}) {
       first: j === 0,
     });
   }
+  const TUN_ROWS = 6;
   rows.forEach((row, ri) => {
-    treadAcc.strip(L(row.d0, row.y, TS), L(row.d1, row.y, TS), (s, p, isB) => [s / 3, isB ? 1 : 0], UP);
+    const skipRow = ri < TUN_ROWS ? skipTunnel : undefined;
+    treadAcc.strip(L(row.d0, row.y, TS), L(row.d1, row.y, TS), (s, p, isB) => [s / 3, isB ? 1 : 0], UP, skipRow);
     if (!row.first) {
-      riserAcc.strip(L(row.d0, row.prevY, TS), L(row.d0, row.y, TS), (s, p, isB) => [s / 3, isB ? 1 : 0], IN);
+      riserAcc.strip(L(row.d0, row.prevY, TS), L(row.d0, row.y, TS), (s, p, isB) => [s / 3, isB ? 1 : 0], IN, skipRow);
     }
     // seat positions
     const dc = row.d0 + 0.4;
     const st = topoFor(hx, hz, r, dc, 0.8);
     const pts = L(dc, row.y, st).slice(0, -1);
     pts.forEach((p, i) => {
+      if (ri < TUN_ROWS && p.z < 0 && (near(p, TUN_X, TUN_HALF + 0.4) || near(p, -TUN_X, TUN_HALF + 0.4))) return;
       const ry = Math.atan2(-p.nx, -p.nz);
       seatSpecs.push({ p, ry, row: ri, i, upper: row.upper, y: row.y });
       seats.push({ x: p.x, y: row.y, z: p.z, ry, nx: p.nx, nz: p.nz, upper: row.upper });
@@ -870,6 +983,7 @@ export function buildArena(scene, RINK, opts = {}) {
 
   return {
     seats,
+    layout,
     scoreboard,
     ice,
     bakeReflection,

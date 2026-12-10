@@ -183,3 +183,42 @@ html, body {
   pointer-events: none;
   white-space: nowrap;
 }
+
+/* ---------- Cutscenes ---------- */
+#fade {
+  position: absolute;
+  inset: 0;
+  background: #000;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.45s ease;
+  z-index: 30;
+}
+#cine { position: absolute; inset: 0; pointer-events: none; z-index: 15; }
+.cine-bar { position: absolute; left: 0; right: 0; height: 11vh; background: #000; }
+.cine-top { top: 0; }
+.cine-bottom { bottom: 0; }
+#cine-title {
+  position: absolute;
+  left: 6vw;
+  bottom: 15vh;
+  display: flex;
+  flex-direction: column;
+  opacity: 0;
+  transform: translateX(-24px);
+  transition: opacity 0.5s ease, transform 0.5s ease;
+  text-shadow: 0 4px 18px rgba(0, 0, 0, 0.8);
+}
+#cine-title.show { opacity: 1; transform: none; }
+.ct-sub { font-size: 18px; letter-spacing: 6px; color: #cbd5e1; font-weight: 700; }
+.ct-main { font-size: clamp(34px, 6vw, 72px); font-weight: 900; letter-spacing: 3px; line-height: 1.05; }
+#cine-skip {
+  position: absolute;
+  right: 3vw;
+  bottom: 3.2vh;
+  font-size: 14px;
+  color: #cbd5e1;
+  opacity: 0.85;
+  letter-spacing: 1px;
+}
+body.cutscene #hud, body.cutscene #crosshair, body.cutscene #charge, body.cutscene #banner { visibility: hidden; }

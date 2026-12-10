@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 // Resolved through the import map in the page <head> (see src/renderer.tsx)
-import { buildArena, roundedHalf } from './arena.js?v=10';
+import { buildArena, roundedHalf } from './arena.js?v=11';
+import { deps, buildSkater, poseSkater, buildGoalie, poseGoalie, buildFPRig, poseFPRig } from './players.js?v=11';
 
 /* ======================================================================
    First-person hockey
@@ -11,8 +12,10 @@ import { buildArena, roundedHalf } from './arena.js?v=10';
 /* ---------------- Constants ---------------- */
 // Full-size sheet with rounded corners: 76 m x 34 m (an NHL rink is 61 x 26).
 // goalX is the goal line, 4 m out from the end boards so skaters can go behind the net.
-const RINK = { hx: 38, hz: 17, r: 9, goalX: 34, mouth: 1.1, blueX: 13 };
-const NET_DEPTH = 1.15;
+// The goals are bigger than regulation (3.0 m x 1.5 m instead of 1.83 m x 1.22 m) so scoring is easier.
+const RINK = { hx: 38, hz: 17, r: 9, goalX: 34, mouth: 1.5, blueX: 13 };
+const GOAL_H = 1.5;
+const NET_DEPTH = 1.3;
 const BOARD_PAD_PUCK = 0.25;
 const BOARD_PAD_SKATER = 0.5;
 const NET_CLEAR = 0.9;          // how close a skater may get to the net frame
@@ -48,6 +51,8 @@ const TEAMS = {
   home: { name: 'CARDINALS', jersey: 0xc8102e, sleeve: 0xc8102e, stripe: 0xffffff, trim: 0xffffff, pants: 0xe5e7eb, attack: 1 },
   away: { name: 'ST. BONAVENTURE', jersey: 0xf2b705, sleeve: 0x0b6e3a, stripe: 0x0b6e3a, trim: 0x0b6e3a, pants: 0x0b5d34, attack: -1 },
 };
+deps.TEAMS = TEAMS;
+deps.cardinalTexture = cardinalTexture;
 // Formation spots: [forward offset toward attacking net, z]
 const SPOTS = { C: [-0.6, 0], W1: [4.5, 8], W2: [4.5, -8], D1: [-11, 6], D2: [-11, -6] };
 
@@ -68,7 +73,7 @@ const formatClock = (t) => {
 };
 
 /* ---------------- State ---------------- */
-let renderer, scene, camera, fpStick;
+let renderer, scene, camera, fpRig, fpView;
 let fpSkates = [];      // skates seen when you look down at the ice
 let frameDt = 0;
 let pitch = 0;
@@ -198,21 +203,12 @@ function initThree() {
     scene.add(l);
   }
 
-  // Stick held in the first-person view
-  fpStick = new THREE.Group();
-  const shaft = mk(new THREE.BoxGeometry(0.04, 0.04, 1.3), M(0x6b4f2a));
-  shaft.position.set(0, 0, -0.6);
-  const blade = mk(new THREE.BoxGeometry(0.06, 0.25, 0.35), M(0x111111));
-  blade.position.set(0, -0.12, -1.25);
-  const glove = mk(new THREE.BoxGeometry(0.16, 0.16, 0.18), M(TEAMS.home.trim));
-  glove.position.set(0, 0, -0.1);
-  // Red jersey sleeve running back toward the shoulder, so your team color shows
-  const sleeve = mk(new THREE.BoxGeometry(0.2, 0.2, 0.5), M(TEAMS.home.sleeve));
-  sleeve.position.set(0, -0.02, 0.25);
-  fpStick.add(shaft, blade, glove, sleeve);
-  fpStick.position.set(0.28, -0.36, -0.45);
-  fpStick.rotation.set(-0.2, -0.05, 0.1);
-  camera.add(fpStick);
+  // First-person arms and stick: they live in the scene at eye height (turned with the body,
+  // not with the head pitch) so the blade stays on the ice when you look around.
+  fpRig = buildFPRig(TEAMS.home.sleeve);
+  scene.add(fpRig.group);
+  fpView = new THREE.Group();
+  camera.add(fpView);
 
   // Skates: visible when you look down at the ice (camera is 1.6 above the ice)
   for (const sx of [-0.14, 0.14]) {
@@ -223,7 +219,7 @@ function initThree() {
     blade.position.set(0, -1.58, 0);
     sk.add(boot, blade);
     sk.position.set(sx, 0, -0.55);
-    camera.add(sk);
+    fpView.add(sk);
     fpSkates.push(sk);
   }
 }
@@ -287,19 +283,26 @@ function buildGoal(sx) {
   const x = sx * RINK.goalX;
   const red = M(0xc8102e, { metalness: 0.3 });
   for (const z of [-RINK.mouth, RINK.mouth]) {
-    const post = mk(new THREE.CylinderGeometry(0.035, 0.035, 1.2, 10), red);
-    post.position.set(x, 0.6, z);
+    const post = mk(new THREE.CylinderGeometry(0.04, 0.04, GOAL_H, 10), red);
+    post.position.set(x, GOAL_H / 2, z);
     scene.add(post);
+    // base rail running back along the ice
+    const rail = mk(new THREE.BoxGeometry(NET_DEPTH, 0.05, 0.05), red);
+    rail.position.set(x + sx * NET_DEPTH / 2, 0.03, z);
+    scene.add(rail);
   }
-  const bar = mk(new THREE.CylinderGeometry(0.035, 0.035, RINK.mouth * 2, 10), red);
+  const bar = mk(new THREE.CylinderGeometry(0.04, 0.04, RINK.mouth * 2, 10), red);
   bar.rotation.x = Math.PI / 2;
-  bar.position.set(x, 1.2, 0);
+  bar.position.set(x, GOAL_H, 0);
   scene.add(bar);
+  const back = mk(new THREE.BoxGeometry(0.05, 0.05, RINK.mouth * 2), red);
+  back.position.set(x + sx * NET_DEPTH, 0.03, 0);
+  scene.add(back);
   const net = new THREE.Mesh(
-    new THREE.BoxGeometry(NET_DEPTH, 1.2, RINK.mouth * 2, 6, 4, 8),
-    new THREE.MeshBasicMaterial({ color: 0xffffff, wireframe: true, transparent: true, opacity: 0.45 })
+    new THREE.BoxGeometry(NET_DEPTH, GOAL_H, RINK.mouth * 2, 6, 6, 16),
+    new THREE.MeshBasicMaterial({ color: 0xffffff, wireframe: true, transparent: true, opacity: 0.5 })
   );
-  net.position.set(x + sx * NET_DEPTH / 2, 0.6, 0);
+  net.position.set(x + sx * NET_DEPTH / 2, GOAL_H / 2, 0);
   scene.add(net);
 }
 
@@ -325,144 +328,8 @@ function updateConeColors() {
   });
 }
 
-function buildSkaterMesh(team, isGoalie) {
-  const t = TEAMS[team];
-  const jersey = M(t.jersey);
-  const trim = M(t.trim);
-  const pants = M(t.pants);
-  const skin = M(0xf1c7a0);
-  const dark = M(0x111827);
-  const g = new THREE.Group();
-
-  // Each leg pivots at the hip so strides swing forward and back. Skates are a
-  // black boot with a steel blade underneath.
-  const bootMat = M(0x1f2937);
-  const steel = M(0xcbd5e1, { metalness: 0.7, roughness: 0.3 });
-  const legs = [];
-  for (const sx of [-0.13, 0.13]) {
-    const hip = new THREE.Group();
-    hip.position.set(sx, 0.86, 0);
-    const legPants = mk(new THREE.BoxGeometry(0.2, 0.62, 0.24), pants);
-    legPants.position.y = -0.31;
-    const boot = mk(new THREE.BoxGeometry(0.22, 0.2, 0.3), bootMat);
-    boot.position.y = -0.72;
-    const blade = mk(new THREE.BoxGeometry(0.03, 0.04, 0.36), steel);
-    blade.position.y = -0.84;
-    hip.add(legPants, boot, blade);
-    g.add(hip);
-    legs.push(hip);
-  }
-
-  const torso = mk(new THREE.BoxGeometry(isGoalie ? 0.62 : 0.5, 0.62, 0.32), jersey);
-  torso.position.y = 1.12;
-  const belt = mk(new THREE.BoxGeometry(isGoalie ? 0.64 : 0.52, 0.07, 0.33), trim);
-  belt.position.y = 0.86;
-  g.add(torso, belt);
-  // Chest stripe in the team's stripe color
-  const band = mk(new THREE.BoxGeometry(isGoalie ? 0.64 : 0.5, 0.09, 0.02), M(t.stripe));
-  band.position.set(0, 1.28, -0.165);
-  g.add(band);
-  if (team === 'home') {
-    // Cardinal crest on the chest (front of the skater is -z)
-    const crest = new THREE.Mesh(
-      new THREE.PlaneGeometry(0.34, 0.34),
-      new THREE.MeshStandardMaterial({ map: cardinalTexture(), transparent: true, alphaTest: 0.5, roughness: 0.5 })
-    );
-    crest.position.set(0, 1.13, -0.166);
-    crest.rotation.y = Math.PI;
-    g.add(crest);
-  }
-
-  for (const sx of [-0.34, 0.34]) {
-    const arm = mk(new THREE.BoxGeometry(0.15, 0.6, 0.15), M(t.sleeve));
-    arm.position.set(sx, 1.1, 0);
-    g.add(arm);
-  }
-
-  const head = mk(new THREE.SphereGeometry(0.14, 16, 12), skin);
-  head.position.y = 1.62;
-  const helmet = mk(new THREE.SphereGeometry(0.165, 16, 12), jersey);
-  helmet.position.y = 1.67;
-  g.add(head, helmet);
-
-  if (!isGoalie) {
-    const shaft = mk(new THREE.BoxGeometry(0.035, 0.035, 1.3), dark);
-    shaft.position.set(0.25, 0.5, -0.75);
-    const blade = mk(new THREE.BoxGeometry(0.05, 0.22, 0.3), dark);
-    blade.position.set(0.25, 0.12, -1.3);
-    g.add(shaft, blade);
-  }
-
-  g.userData = { legs };
-  return g;
-}
-
 // Goalie: leg pads that fan out flat in the butterfly, a stick on the ice in front,
 // and a catching glove and blocker. Only the upper body drops on butterfly.
-function buildGoalieMesh(team) {
-  const t = TEAMS[team];
-  const jersey = M(t.jersey);
-  const trim = M(t.trim);
-  const sleeve = M(t.sleeve);
-  const pads = M(t.trim);
-  const skin = M(0xf1c7a0);
-  const wood = M(0x6b4f2a);
-  const g = new THREE.Group();
-  const root = new THREE.Group(); // upper body
-  g.add(root);
-
-  const legs = [];
-  for (const sx of [-0.14, 0.14]) {
-    const hip = new THREE.Group();
-    hip.position.set(sx, 0.86, 0);
-    const pad = mk(new THREE.BoxGeometry(0.26, 0.86, 0.46), pads);
-    pad.position.y = -0.43;
-    hip.add(pad);
-    g.add(hip);
-    legs.push(hip);
-  }
-
-  const torso = mk(new THREE.BoxGeometry(0.66, 0.62, 0.34), jersey);
-  torso.position.y = 1.12;
-  const belt = mk(new THREE.BoxGeometry(0.68, 0.07, 0.35), trim);
-  belt.position.y = 0.86;
-  const band = mk(new THREE.BoxGeometry(0.66, 0.09, 0.02), M(t.stripe));
-  band.position.set(0, 1.28, -0.175);
-  root.add(torso, belt, band);
-
-  for (const sx of [-0.42, 0.42]) {
-    const arm = mk(new THREE.BoxGeometry(0.2, 0.55, 0.2), sleeve);
-    arm.position.set(sx, 1.1, -0.1);
-    arm.rotation.x = -0.5;
-    root.add(arm);
-  }
-  const catchGlove = mk(new THREE.BoxGeometry(0.24, 0.22, 0.24), pads);
-  catchGlove.position.set(-0.46, 1.35, -0.3);
-  const blocker = mk(new THREE.BoxGeometry(0.22, 0.2, 0.26), pads);
-  blocker.position.set(0.44, 0.92, -0.45);
-  root.add(catchGlove, blocker);
-
-  const head = mk(new THREE.SphereGeometry(0.16, 16, 12), skin);
-  head.position.y = 1.66;
-  const helmet = mk(new THREE.SphereGeometry(0.18, 16, 12), jersey);
-  helmet.position.y = 1.72;
-  const mask = mk(new THREE.BoxGeometry(0.26, 0.14, 0.05), trim);
-  mask.position.set(0, 1.62, -0.17);
-  root.add(head, helmet, mask);
-
-  // Goalie stick lies on the ice in front of the pads
-  const stick = new THREE.Group();
-  const shaft = mk(new THREE.BoxGeometry(0.05, 0.05, 1.5), wood);
-  shaft.position.set(0.3, 0.03, -0.75);
-  const blade = mk(new THREE.BoxGeometry(0.06, 0.22, 0.45), wood);
-  blade.position.set(0.3, 0.11, -1.5);
-  stick.add(shaft, blade);
-  g.add(stick);
-
-  g.userData = { root, legs };
-  return g;
-}
-
 function buildPuck() {
   puck.mesh = mk(new THREE.CylinderGeometry(0.2, 0.2, 0.05, 20), M(0x0a0a0a, { roughness: 0.3 }));
   puck.mesh.visible = false;
@@ -493,10 +360,17 @@ function makeEntity(team, role, opts = {}) {
     carryT: 0,
     decideT: 2,
     stride: 0,
-    saveP: opts.saveP ?? 0.7,
+    saveP: opts.saveP ?? 0.5,
     drop: 0,          // goalie butterfly amount, 0 = standing, 1 = full butterfly
+    freeze: 0,        // goalie: seconds left of the reaction delay after a shot
+    trackZ: 0,        // goalie: lagging estimate of where the puck is
+    swing: null,      // stick swing in progress (shot / pass / poke)
+    pose: 'skate',
+    extra: null,      // cutscene pose overrides
+    hug: null,
+    lift: 0,
     ...skillOf(!!opts.human),
-    mesh: opts.goalie ? buildGoalieMesh(team) : buildSkaterMesh(team, false),
+    mesh: opts.goalie ? buildGoalie(team) : buildSkater(team),
   };
   s.mesh.visible = !s.human; // the human sees through their own eyes
   scene.add(s.mesh);
@@ -504,30 +378,37 @@ function makeEntity(team, role, opts = {}) {
   return s;
 }
 
-function placeAtSpot(s) {
+function spotOf(s) {
   const att = TEAMS[s.team].attack;
-  if (s.practicePartner) {
-    s.x = PARTNER_SPOT.x;
-    s.z = PARTNER_SPOT.z;
-  } else if (s.isGoalie) {
-    s.x = -att * GOALIE_X;
-    s.z = 0;
-  } else {
-    const [fx, fz] = SPOTS[s.role];
-    s.x = att * fx;
-    s.z = fz;
-  }
-  s.h = att > 0 ? 0 : Math.PI;
+  const h = att > 0 ? 0 : Math.PI;
+  if (s.practicePartner) return { x: PARTNER_SPOT.x, z: PARTNER_SPOT.z, h };
+  if (s.isGoalie) return { x: -att * GOALIE_X, z: 0, h };
+  const [fx, fz] = SPOTS[s.role];
+  return { x: att * fx, z: fz, h };
+}
+
+function placeAtSpot(s) {
+  const p = spotOf(s);
+  s.x = p.x;
+  s.z = p.z;
+  s.h = p.h;
   s.vx = 0;
   s.vz = 0;
   s.carryT = 0;
   s.cool = 0;
+  s.swing = null;
+  s.freeze = 0;
+  s.trackZ = 0;
 }
+
+const benchers = [];
 
 function buildRoster(mode) {
   for (const s of [...skaters, ...goalies]) scene.remove(s.mesh);
+  for (const b of benchers) scene.remove(b.mesh);
   skaters.length = 0;
   goalies.length = 0;
+  benchers.length = 0;
 
   me = makeEntity('home', 'C', { human: true });
   skaters.push(me);
@@ -535,16 +416,44 @@ function buildRoster(mode) {
   if (mode === 'practice') {
     partner = makeEntity('home', 'W1', { partner: true });
     skaters.push(partner);
-    goalies.push(makeEntity('away', 'G', { goalie: true, saveP: 0.5 }));
+    goalies.push(makeEntity('away', 'G', { goalie: true, saveP: 0.3 }));
   } else {
     partner = null;
     for (const r of ['W1', 'W2', 'D1', 'D2']) skaters.push(makeEntity('home', r));
     for (const r of ['C', 'W1', 'W2', 'D1', 'D2']) skaters.push(makeEntity('away', r));
     goalies.push(makeEntity('home', 'G', { goalie: true }));
     goalies.push(makeEntity('away', 'G', { goalie: true }));
+    buildBenchPlayers();
   }
   for (const c of cones) c.group.visible = mode === 'practice';
   if (crowd.bodies) crowd.bodies.visible = crowd.heads.visible = mode === 'game';
+}
+
+// Teammates waiting their turn on each team's bench (sitting, cheering after home goals)
+function buildBenchPlayers() {
+  const L = arena.layout.benches;
+  for (const team of ['home', 'away']) {
+    const bn = L[team];
+    bn.offsets.forEach((off, i) => {
+      const mesh = buildSkater(team);
+      scene.add(mesh);
+      benchers.push({ mesh, team, i, x: bn.cx + off, z: bn.seatZ + 0.05, y0: bn.y, dirty: true, cheering: false });
+    });
+  }
+}
+
+function updateBenchers(t) {
+  for (const b of benchers) {
+    const cheering = b.team === 'home' && crowd.cheer > 0;
+    if (!cheering && !b.dirty && !b.cheering) continue;
+    b.cheering = cheering;
+    b.dirty = false;
+    const w = Math.sin(t * 7 + b.i * 1.3);
+    const bodyY = cheering
+      ? poseSkater(b.mesh, { mode: 'stand', lift: 1.3 + 0.25 * w, raiseY: 0.45, yaw: 0.1, reach: 0.1 })
+      : poseSkater(b.mesh, { mode: 'sit', lift: 1.15, raiseY: -0.42, yaw: 0.15 });
+    b.mesh.position.set(b.x, b.y0 + bodyY + (cheering ? Math.abs(w) * 0.06 : 0), cheering ? b.z - 0.55 : b.z);
+  }
 }
 
 function faceoff() {
@@ -698,12 +607,17 @@ function updateGoalie(g, dt) {
   const att = TEAMS[g.team].attack;
   g.x = -att * GOALIE_X;
   g.h = att > 0 ? 0 : Math.PI;
-  const tz = clamp(puck.z * 0.5, -1.4, 1.4);
-  g.z += clamp(tz - g.z, -4.5 * dt, 4.5 * dt);
+  // The goalie is a step behind: he follows where the puck was a moment ago, moves
+  // sideways slowly, and freezes for a beat right after a shot is taken.
+  g.trackZ += (puck.z - g.trackZ) * Math.min(1, 2.2 * dt);
+  const limit = RINK.mouth - 0.5;
+  const tz = clamp(g.trackZ * 0.5, -limit, limit);
+  if (g.freeze > 0) g.freeze -= dt;
+  else g.z += clamp(tz - g.z, -3.2 * dt, 3.2 * dt);
   // Butterfly: drop to the ice as the puck nears the crease
   const gap = Math.abs(puck.x - g.x);
   const want = gap < 12 ? clamp((12 - gap) / 6, 0, 1) : 0;
-  g.drop = (g.drop || 0) + clamp(want - (g.drop || 0), -4 * dt, 4 * dt);
+  g.drop = (g.drop || 0) + clamp(want - (g.drop || 0), -3.5 * dt, 3.5 * dt);
 }
 
 function updatePartner(s, dt) {
@@ -757,7 +671,7 @@ function updateAI(s, dt) {
     const pressured = foe.d < 3.2;
     // Under pressure, get rid of the puck instead of holding it
     if (pressured) s.decideT = Math.min(s.decideT, s.carryT);
-    if (s.carryT >= s.decideT) {
+    if (s.carryT >= s.decideT && !s.swing) {
       if (!tryShoot(s) && !tryPass(s)) s.decideT = s.carryT + (pressured ? 0.15 : 0.5);
     }
     if (puck.carrier === s) {
@@ -820,14 +734,24 @@ function releasePuck(s, vx, vz, vy = 0) {
   puck.vy = vy;
   puck.y = vy > 0 ? 0.25 : 0; // a lifted shot starts off the ice (stick height)
   s.cool = 0.5;
+  // Goalie reaction delay: a hard shot toward his net freezes him for a moment
+  if (Math.hypot(vx, vz) > 9) {
+    for (const g of goalies) {
+      if (Math.sign(vx) === Math.sign(g.x) && Math.abs(puck.x - g.x) > 5) g.freeze = rand(0.3, 0.5);
+    }
+  }
 }
 
 function passTo(s, tx, tz) {
-  const dx = tx - puck.x;
-  const dz = tz - puck.z;
-  const d = Math.hypot(dx, dz) || 1;
-  const v = clamp(d * ICE_FRICTION * 1.3, 6, 22);
-  releasePuck(s, (dx / d) * v, (dz / d) * v);
+  // The pass leaves the stick when the swing connects, not instantly
+  startSwing(s, 'pass', () => {
+    if (puck.carrier !== s) return;
+    const dx = tx - puck.x;
+    const dz = tz - puck.z;
+    const d = Math.hypot(dx, dz) || 1;
+    const v = clamp(d * ICE_FRICTION * 1.3, 6, 22);
+    releasePuck(s, (dx / d) * v, (dz / d) * v);
+  });
 }
 
 // Harder shots drift further off target. lift > 0 sends the puck up in an arc.
@@ -858,7 +782,7 @@ function checkPickup() {
   if (Math.hypot(puck.vx, puck.vz) > 18) return;
   if (puck.y > 0.4) return; // too high to pick up off the ice
   let best = null;
-  let bd = 1.2;
+  let bd = 1.4;
   for (const s of skaters) {
     if (s.cool > 0) continue;
     const d = dist(s, puck);
@@ -881,11 +805,14 @@ function checkSteal(dt) {
 }
 
 function pokeCheck() {
-  if (!playable() || me.pokeCd > 0) return;
+  if (!playable() || me.pokeCd > 0 || me.swing) return;
   me.pokeCd = 0.9;
-  const c = puck.carrier;
-  if (!c || c.team === me.team) return;
-  if (dist(me, c) < 2.0 && Math.random() < 0.55) transfer(me);
+  // The stick sweeps out along the ice; the check lands when it reaches the puck carrier
+  startSwing(me, 'poke', () => {
+    const c = puck.carrier;
+    if (!c || c.team === me.team) return;
+    if (dist(me, c) < 2.4 && Math.random() < 0.55) transfer(me);
+  });
 }
 
 function tryShoot(s) {
@@ -897,7 +824,13 @@ function tryShoot(s) {
   const dx = gx - s.x;
   const dz = tz - s.z;
   const d = Math.hypot(dx, dz) || 1;
-  shootAt(s, dx / d, dz / d, rand(0.6, 1), d > 14 && Math.random() < 0.4 ? 1 : 0);
+  const power = rand(0.6, 1);
+  const lift = d > 14 && Math.random() < 0.4 ? 1 : 0;
+  const ux = dx / d;
+  const uz = dz / d;
+  startSwing(s, 'shot', () => {
+    if (puck.carrier === s) shootAt(s, ux, uz, power, lift);
+  }, power);
   return true;
 }
 
@@ -943,8 +876,12 @@ function updatePuck(dt) {
   if (puck.carrier) {
     const c = puck.carrier;
     const f = dirOf(c.h);
-    puck.x = c.x + f.x * 0.85;
-    puck.z = c.z + f.z * 0.85;
+    // The puck sits on the blade, so it follows the stickhandling wobble
+    const yw = c.dribYaw || 0;
+    const lx = 0.27 * Math.cos(yw) - 1.15 * Math.sin(yw);     // to the skater's right
+    const fw = 0.27 * Math.sin(yw) + 1.15 * Math.cos(yw);     // straight ahead
+    puck.x = c.x + f.x * fw - f.z * lx;
+    puck.z = c.z + f.z * fw + f.x * lx;
     constrainToRink(puck, BOARD_PAD_PUCK);
     pushOutOfNet(puck, 0);
     puck.vx = c.vx;
@@ -982,14 +919,14 @@ function updatePuck(dt) {
     if (!crossed) continue;
     const t = (gl - px0) / (puck.x - px0);
     const zc = pz0 + (puck.z - pz0) * t;
-    if (Math.abs(zc) < RINK.mouth && puck.y < 1.1) {
+    if (Math.abs(zc) < RINK.mouth && puck.y < GOAL_H - 0.1) {
       onGoal(sx > 0 ? 'home' : 'away');
       return;
     }
   }
 
   // The net frame is solid from the back and sides
-  if (puck.y < 1.2) {
+  if (puck.y < GOAL_H) {
     const hit = pushOutOfNet(puck, 0);
     if (hit) {
       const vn = puck.vx * hit.nx + puck.vz * hit.nz;
@@ -1010,7 +947,7 @@ function updatePuck(dt) {
   // Goalie saves: roll once per approach
   for (const g of goalies) {
     if (g.cool > 0 || Math.sign(puck.vx) !== Math.sign(g.x)) continue;
-    if (Math.abs(puck.x - g.x) < 1.6 && Math.abs(puck.z - g.z) < 1.2 && puck.y < 1.2) {
+    if (Math.abs(puck.x - g.x) < 1.6 && Math.abs(puck.z - g.z) < 1.0 && puck.y < GOAL_H) {
       g.cool = 0.6;
       if (Math.random() < g.saveP) {
         const side = -Math.sign(g.x); // away from the goalie
@@ -1022,6 +959,290 @@ function updatePuck(dt) {
       }
     }
   }
+}
+
+/* ---------------- Stick swings ---------------- */
+// A swing is a short animation of the stick (and shoulders). The puck leaves the
+// blade at the moment the blade passes through it, not when the button is pressed.
+const REST = { yaw: 0, lift: 0, reach: 0, raiseY: 0, twist: 0, lean: 0 };
+const smooth = (t) => t * t * (3 - 2 * t);
+const SWEEP_END = { shot: 0.45, pass: 0.25 };
+const backYaw = (wind) => -(1.0 + 0.9 * wind);
+
+function startSwing(s, kind, onHit, wind = 1, windT = null) {
+  if (s.swing) return false;
+  const sw = { kind, t: 0, onHit, hit: false, wind };
+  if (kind === 'poke') {
+    sw.windT = 0;
+    sw.hitT = 0.14;
+    sw.dur = 0.5;
+  } else {
+    sw.windT = windT ?? (kind === 'shot' ? (s.human ? 0 : 0.28) : 0.06);
+    sw.yb = kind === 'shot' ? backYaw(wind) : -0.6;
+    sw.yE = SWEEP_END[kind];
+    sw.liftB = kind === 'shot' ? 0.15 + 0.5 * wind : 0.05;
+    sw.S = kind === 'shot' ? 0.2 : 0.15;
+    // the blade crosses the puck (yaw 0) at this fraction of the sweep
+    const f = Math.pow(-sw.yb / (sw.yE - sw.yb), 1 / 1.5);
+    sw.hitT = sw.windT + sw.S * f;
+    sw.dur = sw.windT + sw.S + 0.2;
+  }
+  s.swing = sw;
+  return true;
+}
+
+function swingPose(sw) {
+  const t = sw.t;
+  if (sw.kind === 'poke') {
+    const k = Math.sin(Math.PI * clamp((t / sw.dur) * 1.2, 0, 1));
+    return { yaw: -0.12 * k, lift: -0.04, reach: 0.45 * k, raiseY: 0, twist: 0.25 * k, lean: 0.3 * k };
+  }
+  if (t < sw.windT) {
+    const u = smooth(t / sw.windT);
+    return { yaw: sw.yb * u, lift: sw.liftB * u, reach: 0, raiseY: 0.05 * u, twist: sw.yb * u * 0.5, lean: 0 };
+  }
+  const v = clamp((t - sw.windT) / sw.S, 0, 1);
+  if (v < 1) {
+    const yaw = sw.yb + (sw.yE - sw.yb) * Math.pow(v, 1.5);
+    return { yaw, lift: sw.liftB * (1 - v) * (1 - v), reach: 0, raiseY: 0.05 * (1 - v), twist: yaw * 0.5, lean: 0.12 * v };
+  }
+  const u = smooth(clamp((t - sw.windT - sw.S) / Math.max(0.05, sw.dur - sw.windT - sw.S), 0, 1));
+  const yaw = sw.yE * (1 - u);
+  const lift = sw.kind === 'shot' ? 0.5 * sw.wind * Math.sin(Math.PI * u) : 0;
+  return { yaw, lift, reach: 0, raiseY: 0, twist: yaw * 0.5, lean: 0.12 * (1 - u) };
+}
+
+function updateSticks(dt) {
+  for (const s of skaters) {
+    const carrying = puck.carrier === s;
+    s.dribT = (s.dribT || 0) + dt * 5;
+    s.dribYaw = carrying ? 0.15 * Math.sin(s.dribT) : 0;
+    let k = REST;
+    if (s.swing) {
+      const sw = s.swing;
+      sw.t += dt;
+      if (!sw.hit && sw.t >= sw.hitT) {
+        sw.hit = true;
+        if (sw.onHit) sw.onHit();
+      }
+      if (sw.t >= sw.dur) s.swing = null;
+      else k = swingPose(sw);
+    } else if (s.human && charging && carrying) {
+      // holding the shot: the stick draws back the longer you charge
+      const w = clamp(charge, 0.2, 1);
+      const u = smooth(Math.min(1, charge * 4));
+      k = { yaw: backYaw(w) * u, lift: (0.15 + 0.5 * w) * u, reach: 0, raiseY: 0.05 * u, twist: backYaw(w) * u * 0.5, lean: 0 };
+    } else if (carrying) {
+      k = { yaw: s.dribYaw, lift: 0, reach: 0, raiseY: 0, twist: s.dribYaw * 0.4, lean: 0 };
+    }
+    s.sk = k;
+  }
+}
+
+/* ---------------- Cutscenes ---------------- */
+// Scripted scenes run instead of the simulation: the team intro from the tunnels,
+// and the Cardinals' goal celebration. ENTER / SPACE / click skips them.
+let cut = null;
+const cutCam = { x: 0, y: 2, z: 0, tx: 0, ty: 1, tz: 0, fov: 60 };
+const mixn = (a, b, t) => a + (b - a) * t;
+const HUG_L = new THREE.Vector3(-0.3, 1.3, -0.55);
+const HUG_R = new THREE.Vector3(0.3, 1.3, -0.55);
+
+function setCine(on) {
+  document.body.classList.toggle('cutscene', on);
+  $('cine').classList.toggle('hidden', !on);
+}
+function setFade(a) { $('fade').style.opacity = String(a); }
+function showTitle(main, sub, color) {
+  const el = $('cine-title');
+  el.innerHTML = `<span class="ct-sub">${sub}</span><span class="ct-main" style="color:${color}">${main}</span>`;
+  el.classList.add('show');
+}
+function hideTitle() { $('cine-title').classList.remove('show'); }
+
+// Kinematic skating for scripted movement (ignores the boards, so skaters can use the tunnels)
+function kinMove(s, tx, tz, vmax, dt, o = {}) {
+  const dx = tx - s.x;
+  const dz = tz - s.z;
+  const d = Math.hypot(dx, dz);
+  if (!o.through && d < 0.15) { s.vx = 0; s.vz = 0; return true; }
+  const want = Math.atan2(dz, dx);
+  s.h += clamp(wrapAngle(want - s.h), -(o.turn ?? 5) * dt, (o.turn ?? 5) * dt);
+  const facing = Math.max(0, Math.cos(wrapAngle(want - s.h)));
+  const target = (o.through ? vmax : Math.min(vmax, d * 2.5 + 0.8)) * facing;
+  const cur = Math.hypot(s.vx, s.vz);
+  const sp = cur + clamp(target - cur, -14 * dt, 7 * dt);
+  s.vx = Math.cos(s.h) * sp;
+  s.vz = Math.sin(s.h) * sp;
+  s.x += s.vx * dt;
+  s.z += s.vz * dt;
+  return false;
+}
+
+const ROLE_ORDER = ['G', 'D1', 'D2', 'W1', 'W2', 'C'];
+
+function startIntro() {
+  const T = arena.layout.tunnels;
+  const actors = [];
+  for (const team of ['home', 'away']) {
+    const tun = T[team];
+    const group = [...goalies, ...skaters]
+      .filter((e) => e.team === team)
+      .sort((a, b) => ROLE_ORDER.indexOf(a.role) - ROLE_ORDER.indexOf(b.role));
+    group.forEach((e, i) => {
+      const sp = spotOf(e);
+      e.x = tun.x;
+      e.z = -19.2 - 1.05 * i;
+      e.h = Math.PI / 2;
+      e.vx = 0;
+      e.vz = 0;
+      e.swing = null;
+      e.extra = null;
+      e.sk = REST;
+      e.mesh.visible = true;
+      const wps = e.isGoalie
+        ? [[tun.x, -12], [sp.x, sp.z]]
+        : [[tun.x, -12], [tun.x * 0.35, -6.5], [sp.x, sp.z]];
+      actors.push({ e, delay: (team === 'home' ? 0.5 : 5.4) + i * 0.6, wps, wi: 0, done: false, spot: sp });
+    });
+  }
+  puck.carrier = null;
+  puck.passer = null;
+  puck.x = 0; puck.y = 0; puck.z = 0;
+  puck.vx = 0; puck.vy = 0; puck.vz = 0;
+  game.phase = 'intro';
+  cut = { type: 'intro', t: 0, dur: 15, actors, skippable: true, titles: 0 };
+  setCine(true);
+  setFade(1);
+  requestAnimationFrame(() => setFade(0));
+}
+
+function updateIntro(dt) {
+  const t = cut.t;
+  for (const a of cut.actors) {
+    const e = a.e;
+    if (t < a.delay) { e.vx = 0; e.vz = 0; continue; }
+    if (a.done) {
+      e.vx = 0; e.vz = 0;
+      e.h += clamp(wrapAngle(a.spot.h - e.h), -4 * dt, 4 * dt);
+      continue;
+    }
+    const last = a.wi === a.wps.length - 1;
+    const [tx, tz] = a.wps[a.wi];
+    if (!last && Math.hypot(tx - e.x, tz - e.z) < 1.6) { a.wi++; continue; }
+    const arrived = kinMove(e, tx, tz, e.isGoalie ? 7 : 9.5, dt, { through: !last });
+    if (last && arrived) a.done = true;
+  }
+  // titles
+  const T = arena.layout.tunnels;
+  if (cut.titles === 0 && t > 0.3) { showTitle('CARDINALS', 'HOME TEAM', '#ff4b5e'); cut.titles = 1; }
+  if (cut.titles === 1 && t > 4.6) { hideTitle(); cut.titles = 2; }
+  if (cut.titles === 2 && t > 5.6) { showTitle('ST. BONAVENTURE', 'VISITORS', '#f2b705'); cut.titles = 3; }
+  if (cut.titles === 3 && t > 10.0) { hideTitle(); cut.titles = 4; }
+  if (cut.titles === 4 && t > 10.8) { showTitle('GAME ON', 'FIRST PERIOD', '#ffffff'); cut.titles = 5; }
+  if (cut.titles === 5 && t > 14.0) { hideTitle(); cut.titles = 6; }
+  // cameras
+  if (t < 5.2) {
+    const u = t / 5.2;
+    Object.assign(cutCam, { x: T.home.x + mixn(7, 3, u), y: 1.6, z: mixn(-3, 4, u), tx: T.home.x, ty: 1.5, tz: -15.5, fov: 58 });
+  } else if (t < 10.4) {
+    const u = (t - 5.2) / 5.2;
+    Object.assign(cutCam, { x: T.away.x + mixn(-7, -3, u), y: 1.6, z: mixn(-3, 4, u), tx: T.away.x, ty: 1.5, tz: -15.5, fov: 58 });
+  } else {
+    const u = smooth(clamp((t - 10.4) / 4.6, 0, 1));
+    Object.assign(cutCam, { x: mixn(-22, -10, u), y: mixn(5.2, 3.6, u), z: mixn(25, 21, u), tx: 0, ty: 1.2, tz: -2, fov: 62 });
+  }
+  setFade(t > cut.dur - 0.5 || t < 0.0 ? 1 : 0);
+}
+
+function startCelebration(scorer) {
+  const mates = skaters.filter((s) => s.team === 'home' && s !== scorer);
+  // the huddle forms where the goal was scored, kept clear of the boards and the net
+  const spot = { x: scorer.x, z: scorer.z };
+  constrainToRink(spot, 4.5);
+  spot.x = clamp(spot.x, -(RINK.goalX - 5), RINK.goalX - 5);
+  const R = 1.05;
+  mates.sort((a, b) => Math.atan2(a.z - spot.z, a.x - spot.x) - Math.atan2(b.z - spot.z, b.x - spot.x));
+  const base = mates.length ? Math.atan2(mates[0].z - spot.z, mates[0].x - spot.x) : 0;
+  const slots = mates.map((m, i) => {
+    const a = base + (i * Math.PI * 2) / mates.length;
+    return { x: spot.x + Math.cos(a) * R, z: spot.z + Math.sin(a) * R, arrived: false };
+  });
+  for (const e of [...skaters, ...goalies]) { e.sk = REST; e.extra = null; e.swing = null; e.hop = 0; }
+  for (const e of skaters) if (e.team !== 'home') { e.vx = 0; e.vz = 0; }
+  puck.carrier = null;
+  cut = { type: 'celebrate', t: 0, dur: 6.0, skippable: true, scorer, mates, slots, spot, camA: 0 };
+  cut.camA0 = Math.atan2(-spot.z, -spot.x) + 0.5;
+  setCine(true);
+  crowd.cheer = cut.dur;
+}
+
+function updateCelebration(dt) {
+  const c = cut;
+  const t = c.t;
+  const sc = c.scorer;
+  const hugT = 1.5;
+  kinMove(sc, c.spot.x, c.spot.z, 6, dt);
+  sc.extra = { mode: 'skate', yaw: 0.05, lift: 1.45, reach: 0, raiseY: 0.55, twist: 0, leanAdd: -0.05 };
+  if (t > hugT) {
+    sc.vx = 0; sc.vz = 0;
+    sc.h += 1.0 * dt;
+    sc.hop = Math.abs(Math.sin(t * 7)) * 0.13;
+  }
+  c.mates.forEach((m, i) => {
+    const slot = c.slots[i];
+    if (t < 0.2 + i * 0.12) {
+      m.extra = { lift: 1.2, raiseY: 0.35, yaw: 0, reach: 0, twist: 0 };
+      return;
+    }
+    if (!slot.arrived) slot.arrived = kinMove(m, slot.x, slot.z, 11, dt, { turn: 7 });
+    if (!slot.arrived) {
+      m.extra = { lift: 1.25, raiseY: 0.4, yaw: 0, reach: 0, twist: 0 };
+    } else {
+      m.vx = 0; m.vz = 0;
+      const want = Math.atan2(c.spot.z - m.z, c.spot.x - m.x);
+      m.h += clamp(wrapAngle(want - m.h), -6 * dt, 6 * dt);
+      m.hop = t > hugT ? Math.abs(Math.sin(t * 7 + i * 0.9)) * 0.1 : 0;
+      m.extra = { mode: 'stand', hideStick: true, leanAdd: 0.28, handL: HUG_L, handR: HUG_R, yaw: 0, lift: 0, reach: 0, raiseY: 0, twist: 0 };
+    }
+  });
+  // camera swings around the huddle and tightens in
+  const k = smooth(clamp(t / 1.6, 0, 1));
+  const a = c.camA0 + 0.5 * t;
+  const rad = mixn(8.5, 4.4, k);
+  const cp = { x: c.spot.x + Math.cos(a) * rad, z: c.spot.z + Math.sin(a) * rad };
+  constrainToRink(cp, 1.2);
+  Object.assign(cutCam, { x: cp.x, y: mixn(1.9, 1.7, k), z: cp.z, tx: c.spot.x, ty: 1.3, tz: c.spot.z, fov: mixn(66, 56, k) });
+  setFade(t > c.dur - 0.45 ? 1 : 0);
+}
+
+function updateCutscene(dt) {
+  cut.t += dt;
+  if (cut.type === 'intro') updateIntro(dt);
+  else updateCelebration(dt);
+  if (cut.t >= cut.dur) endCutscene();
+}
+
+function endCutscene() {
+  const c = cut;
+  cut = null;
+  setCine(false);
+  hideTitle();
+  for (const e of [...skaters, ...goalies]) { e.extra = null; e.hop = 0; e.sk = REST; }
+  if (me) me.mesh.visible = false;
+  camera.fov = 75;
+  camera.updateProjectionMatrix();
+  if (c.type === 'intro') {
+    faceoff();
+    showBanner('vs ST. BONAVENTURE', 2.5);
+  } else {
+    afterGoal();
+  }
+  setFade(0);
+}
+
+function skipCutscene() {
+  if (cut && cut.skippable) endCutscene();
 }
 
 /* ---------------- Game flow ---------------- */
@@ -1050,6 +1271,14 @@ function onGoal(team) {
     crowd.cheer = 3.5;
     game.phaseT = 2.4;
     showBanner(`GOAL! ${TEAMS[team].name}`, 2.2);
+    if (team === 'home') {
+      // Cardinals goal: cut to the team celebration
+      const shooter = puck.passer && puck.passer.team === 'home' && !puck.passer.isGoalie ? puck.passer : null;
+      const homeSk = skaters.filter((x) => x.team === 'home');
+      startCelebration(shooter || nearestOf(homeSk, RINK.goalX, 0) || me);
+      game.phaseT = 999;
+      showBanner('GOAL! CARDINALS', 3.0);
+    }
   }
 }
 
@@ -1185,9 +1414,8 @@ function startGame() {
   game.clock = PERIOD_LENGTH;
   game.score = { home: 0, away: 0 };
   buildRoster('game');
-  faceoff();
   beginSession('GAME');
-  showBanner('vs ST. BONAVENTURE', 2.5);
+  startIntro();
   requestLock();
 }
 
@@ -1295,7 +1523,7 @@ function updateCharge(dt) {
 
 /* ---------------- Input ---------------- */
 function playable() {
-  return running && !paused && !modalOpen && document.pointerLockElement === renderer.domElement;
+  return running && !paused && !modalOpen && !cut && document.pointerLockElement === renderer.domElement;
 }
 
 function requestLock() {
@@ -1311,16 +1539,26 @@ function startCharge() {
 function releaseCharge() {
   if (!charging) return;
   charging = false;
-  if (playable() && puck.carrier === me) {
-    const f = dirOf(me.h);
-    shootAt(me, f.x, f.z, Math.max(0.12, charge), keys.q ? 1 : 0);
-  }
+  const wind = Math.max(0.2, Math.min(1, charge));
+  const power = Math.max(0.12, charge);
   charge = 0;
+  if (!playable() || me.swing) return;
+  if (puck.carrier === me) {
+    const lift = keys.q ? 1 : 0;
+    startSwing(me, 'shot', () => {
+      if (puck.carrier !== me) return;
+      const f = dirOf(me.h);
+      shootAt(me, f.x, f.z, power, lift);
+    }, wind);
+  } else {
+    startSwing(me, 'shot', null, wind); // swing at nothing
+  }
 }
 
 function bindInput() {
   document.addEventListener('keydown', (e) => {
     if (e.code === 'Space') e.preventDefault();
+    if (cut && !e.repeat && (e.code === 'Enter' || e.code === 'Space')) { skipCutscene(); return; }
     switch (e.code) {
       case 'KeyW': keys.w = true; break;
       case 'KeyA': keys.a = true; break;
@@ -1350,6 +1588,11 @@ function bindInput() {
     }
   });
   document.addEventListener('mousedown', (e) => {
+    if (cut) {
+      if (document.pointerLockElement) skipCutscene();
+      else requestLock();
+      return;
+    }
     if (!document.pointerLockElement && running && !modalOpen) {
       requestLock();
       return;
@@ -1378,45 +1621,60 @@ function bindInput() {
 }
 
 /* ---------------- Main loop ---------------- */
-// Skating animation: the faster a skater goes, the wider each leg swings, so
-// strides get longer as speed builds. Standing still gives short, flat legs.
+// Skating animation: stride length grows with speed (see poseSkater). The stick, arms
+// and shoulders follow the swing state computed in updateSticks.
 function animateSkater(s) {
   const sp = Math.hypot(s.vx, s.vz);
   const speedFrac = clamp(sp / 12, 0, 1);
   const moving = clamp((sp - 0.5) / 4, 0, 1);
-  const amp = moving * (0.12 + 0.4 * speedFrac); // swing in radians = stride length
   s.phase = (s.phase || 0) + frameDt * (3 + 3 * speedFrac) * moving;
-  s.amp = amp;
-  const swing = Math.sin(s.phase) * amp;
-  const [left, right] = s.mesh.userData.legs;
-  left.rotation.x = swing;
-  right.rotation.x = -swing;
-  // Lower the body as the stride opens so the blades stay on the ice
-  s.mesh.position.set(s.x, -(1 - Math.cos(amp)) * 0.86, s.z);
+  s.amp = moving * (0.12 + 0.4 * speedFrac);
+  const k = s.sk || REST;
+  const bodyY = poseSkater(s.mesh, {
+    phase: s.phase, speedFrac, moving, mode: 'skate',
+    yaw: k.yaw, lift: k.lift, reach: k.reach, raiseY: k.raiseY, twist: k.twist, leanAdd: k.lean,
+    ...(s.extra || {}),
+  });
+  s.mesh.position.set(s.x, bodyY + (s.hop || 0), s.z);
   // Lean into lateral motion (carving)
   s.mesh.rotation.set(0, faceRot(s.h), clamp(-(s.vs || 0) * 0.03, -0.3, 0.3));
 }
 
-// Goalie pose: pads fan out flat and the upper body drops as the puck gets close
+// Goalie pose: in the butterfly the pads fold out to the sides and the body drops between them
 function animateGoalie(g) {
-  const { root, legs } = g.mesh.userData;
-  const d = g.drop || 0;
+  poseGoalie(g.mesh, g.drop || 0);
   g.mesh.position.set(g.x, 0, g.z);
   g.mesh.rotation.set(0, faceRot(g.h), 0);
-  root.position.y = -0.45 * d;
-  legs[0].rotation.z = -1.45 * d;
-  legs[1].rotation.z = 1.45 * d;
 }
 
 function syncMeshes() {
   for (const s of skaters) animateSkater(s);
   for (const g of goalies) animateGoalie(g);
   puck.mesh.position.set(puck.x, puck.y + 0.025, puck.z);
+  if (me) me.mesh.visible = !!cut; // you see through your own eyes, except in cutscenes
+  if (cut) {
+    fpRig.group.visible = false;
+    fpView.visible = false;
+    camera.position.set(cutCam.x, cutCam.y, cutCam.z);
+    camera.lookAt(cutCam.tx, cutCam.ty, cutCam.tz);
+    if (camera.fov !== cutCam.fov) {
+      camera.fov = cutCam.fov;
+      camera.updateProjectionMatrix();
+    }
+    return;
+  }
+  fpRig.group.visible = true;
+  fpView.visible = true;
   const sp = Math.hypot(me.vx, me.vz);
   const phase = me.phase || 0;
   const bob = Math.abs(Math.sin(phase * 2)) * 0.03 * clamp(sp / 12, 0, 1);
   camera.position.set(me.x, EYE_HEIGHT + bob, me.z);
   camera.rotation.set(pitch, faceRot(me.h), clamp((me.vs || 0) * 0.006, -0.06, 0.06));
+  // Your arms and stick hang from your shoulders and turn with your body (not your head)
+  const k = me.sk || REST;
+  fpRig.group.position.set(me.x, EYE_HEIGHT + bob, me.z);
+  fpRig.group.rotation.set(0, faceRot(me.h), 0);
+  poseFPRig(fpRig, k.yaw, k.lift, k.reach, k.raiseY, k.twist);
   // First-person skates step forward and back with each stride
   const swing = Math.sin(phase) * (me.amp || 0) * 0.8;
   fpSkates[0].position.z = -0.55 - swing;
@@ -1445,6 +1703,7 @@ function simulate(dt) {
   }
   for (const g of goalies) updateGoalie(g, dt);
   separate();
+  updateSticks(dt);
 
   if (!frozen) checkPickup();
   updatePuck(dt);
@@ -1462,7 +1721,10 @@ function loop(now) {
     bannerT -= dt;
     if (bannerT <= 0) $('banner').classList.add('hidden');
   }
-  if (running && !paused) simulate(dt);
+  if (running && !paused) {
+    if (cut) updateCutscene(dt);
+    else simulate(dt);
+  }
   frameDt = dt;
   syncMeshes();
   if (debugCam) {
@@ -1470,6 +1732,7 @@ function loop(now) {
     camera.rotation.set(debugCam.pitch, debugCam.yaw, 0);
   }
   updateCrowd(now / 1000, dt);
+  updateBenchers(now / 1000);
   if (arena) arena.update(now / 1000);
   renderer.render(scene, camera);
   requestAnimationFrame(loop);
@@ -1584,6 +1847,36 @@ window.hockey = {
   // free camera for screenshots: hockey.cam(x, y, z, yawDeg, pitchDeg) or hockey.cam(null)
   cam: (x, y, z, yaw = 0, pitch = 0) => {
     debugCam = x === null ? null : { x, y, z, yaw: (yaw * Math.PI) / 180, pitch: (pitch * Math.PI) / 180 };
+  },
+  skip: skipCutscene,
+  // helpers for automated tests
+  test: {
+    state: () => ({
+      cut: cut ? cut.type : null,
+      t: cut ? +cut.t.toFixed(2) : 0,
+      phase: game.phase,
+      score: { ...game.score },
+      carrier: puck.carrier ? puck.carrier.team + ':' + puck.carrier.role : null,
+      me: { x: +me.x.toFixed(2), z: +me.z.toFixed(2) },
+    }),
+    scoreHome: () => {
+      const shooter = skaters.find((x) => x.team === 'home' && !x.human);
+      puck.passer = shooter;
+      puck.x = RINK.goalX - 0.2; puck.z = 0; puck.y = 0;
+      puck.carrier = null;
+      onGoal('home');
+    },
+    shoot: (power = 1) => {
+      if (puck.carrier !== me) givePuck(me);
+      const f = dirOf(me.h);
+      shootAt(me, f.x, f.z, power, 0);
+    },
+    teleport: (x, z, h) => { me.x = x; me.z = z; if (h !== undefined) me.h = h; },
+    goalie: (i, d) => { goalies[i].drop = d; },
+    swing: (kind) => { if (kind === 'shot') startSwing(me, 'shot', null, 1, 0); else startSwing(me, kind, null); },
+    seek: (t) => { if (cut) cut.t = t; },
+    ff: (sec) => { const n = Math.round(sec * 30); for (let i = 0; i < n && cut; i++) updateCutscene(1 / 30); },
+    frozen: () => goalies.map((g) => +g.freeze.toFixed(2)),
   },
 };
 

@@ -22,6 +22,14 @@ app.get('/', (c) => {
       <div id="charge" class="hidden"><div id="charge-fill"></div></div>
       <div id="banner" class="hidden"></div>
 
+      <div id="cine" class="hidden">
+        <div class="cine-bar cine-top"></div>
+        <div class="cine-bar cine-bottom"></div>
+        <div id="cine-title"></div>
+        <div id="cine-skip">Press ENTER or click to skip</div>
+      </div>
+      <div id="fade"></div>
+
       <section id="overlay" class="screen">
         <div class="panel">
           <h1 id="overlay-title"></h1>
