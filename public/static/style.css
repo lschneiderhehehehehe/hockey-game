@@ -222,3 +222,51 @@ html, body {
   letter-spacing: 1px;
 }
 body.cutscene #hud, body.cutscene #crosshair, body.cutscene #charge, body.cutscene #banner { visibility: hidden; }
+
+/* ---------- Fights ---------- */
+#fight-hud {
+  position: absolute;
+  top: 104px;
+  left: 50%;
+  transform: translateX(-50%);
+  display: flex;
+  align-items: center;
+  gap: 18px;
+  z-index: 12;
+  pointer-events: none;
+  text-shadow: 0 2px 8px rgba(0, 0, 0, 0.8);
+}
+.fh-side { display: flex; flex-direction: column; gap: 4px; width: 260px; }
+.fh-name { font-size: 13px; font-weight: 800; letter-spacing: 2px; color: #fff; }
+#fight-hud .fh-side:last-child .fh-name { text-align: right; }
+.fh-bar { height: 14px; background: rgba(0, 0, 0, 0.6); border: 2px solid #fff; border-radius: 3px; overflow: hidden; }
+.fh-fill { height: 100%; width: 100%; transition: width 0.15s ease; }
+.fh-home { background: linear-gradient(90deg, #c8102e, #ef4444); }
+.fh-away { background: linear-gradient(90deg, #f2b705, #facc15); margin-left: auto; }
+.fh-vs { font-size: 22px; font-weight: 900; color: #ef4444; letter-spacing: 3px; }
+#hit-flash {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: 11;
+  opacity: 0;
+  background: radial-gradient(ellipse at center, rgba(220, 20, 20, 0) 40%, rgba(220, 20, 20, 0.55) 100%);
+}
+#hit-flash.on { animation: hitflash 0.4s ease-out; }
+@keyframes hitflash { 0% { opacity: 1; } 100% { opacity: 0; } }
+#penalty-tag {
+  position: absolute;
+  top: 104px;
+  left: 50%;
+  transform: translateX(-50%);
+  padding: 8px 18px;
+  background: rgba(127, 29, 29, 0.85);
+  border: 2px solid #fff;
+  color: #fff;
+  font-weight: 800;
+  letter-spacing: 2px;
+  font-size: 15px;
+  z-index: 12;
+  pointer-events: none;
+}
+body.cutscene #fight-hud, body.cutscene #penalty-tag { visibility: hidden; }

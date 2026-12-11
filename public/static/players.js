@@ -237,14 +237,15 @@ export function buildSkater(team, o = {}) {
     stick = buildStickRig({ T: new V3(0.12, 1.0, -0.32), J: new V3(0.26, 0.04, -1.0), hand2: 0.3 });
     g.add(stick.yawG);
   }
-  g.userData = { legs, upper, arms, stick };
+  g.userData = { legs, upper, arms, stick, gloveMats: { dark, skin } };
   return g;
 }
 
-// p: { phase, speedFrac, moving, mode, yaw, lift, reach, raiseY, handL, handR, leanAdd, hideStick }
+// p: { phase, speedFrac, moving, mode, yaw, lift, reach, raiseY, handL, handR, leanAdd, hideStick, bare }
+// bare = gloves off (bare fists) for fights
 // Returns how far the whole body must drop so the lowest skate stays on the ice.
 export function poseSkater(m, p) {
-  const { legs, upper, arms, stick } = m.userData;
+  const { legs, upper, arms, stick, gloveMats } = m.userData;
   const sf = p.speedFrac || 0;
   const mv = p.moving || 0;
   let tL, tR, kL, kR, lean;
@@ -286,6 +287,7 @@ export function poseSkater(m, p) {
     SH.set(side * 0.31, 0.46, 0).applyMatrix4(upper.matrix);
     const target = side < 0 ? p.handL || HB : p.handR || HT;
     poseArm(arms[i], SH, target, side, 0.38, 0.42);
+    if (gloveMats) arms[i].glove.material = p.bare ? gloveMats.skin : gloveMats.dark;
   }
   return bodyY;
 }
@@ -404,18 +406,31 @@ export function buildFPRig(sleeveColor) {
     shaftW: 0.045, hand2: 0.4,
   });
   group.add(stick.yawG);
-  const glove = () => box(0.17, 0.2, 0.18, mat(0x14171c), false);
+  const gloveDark = mat(0x14171c);
+  const gloveSkin = mat(0xf1c7a0);
+  const glove = () => box(0.17, 0.2, 0.18, gloveDark, false);
   const arms = [makeArm(group, sleeve, glove(), 0.16, 0.14), makeArm(group, sleeve, glove(), 0.16, 0.14)];
   group.traverse((o) => { o.castShadow = false; o.receiveShadow = false; });
-  return { group, stick, arms };
+  return { group, stick, arms, gloveDark, gloveSkin };
 }
 
 // The rig sits at eye height, turned with the body (not the head pitch), so the
 // blade stays on the ice when you look down. Left hand = lower grip, right = top.
 export function poseFPRig(fp, yaw, lift, reach, raiseY, twist = 0) {
+  fp.stick.yawG.visible = true;
+  fp.arms[0].glove.material = fp.arms[1].glove.material = fp.gloveDark;
   poseStick(fp.stick, yaw, lift, reach, raiseY, 0, HT, HB);
   const cs = Math.cos(twist);
   const sn = Math.sin(twist);
   poseArm(fp.arms[0], SH.set(-0.26 * cs - 0.1 * sn, -0.32, 0.1 * cs - 0.26 * sn), HB, -1, 0.6, 0.62);
   poseArm(fp.arms[1], SH.set(0.26 * cs - 0.1 * sn, -0.32, 0.1 * cs + 0.26 * sn), HT, 1, 0.6, 0.62);
+}
+
+// Fight view: stick put away, bare fists. hl / hr are the fist positions relative to the eyes
+// (x right, y up, -z forward).
+export function poseFPFists(fp, hl, hr) {
+  fp.stick.yawG.visible = false;
+  fp.arms[0].glove.material = fp.arms[1].glove.material = fp.gloveSkin;
+  poseArm(fp.arms[0], SH.set(-0.26, -0.32, 0.1), hl, -1, 0.6, 0.62);
+  poseArm(fp.arms[1], SH.set(0.26, -0.32, 0.1), hr, 1, 0.6, 0.62);
 }

@@ -21,6 +21,19 @@ app.get('/', (c) => {
       <div id="crosshair" class="hidden"></div>
       <div id="charge" class="hidden"><div id="charge-fill"></div></div>
       <div id="banner" class="hidden"></div>
+      <div id="penalty-tag" class="hidden"></div>
+      <div id="hit-flash"></div>
+      <div id="fight-hud" class="hidden">
+        <div class="fh-side">
+          <span id="fh-left-name" class="fh-name">CARDINALS</span>
+          <div class="fh-bar"><div id="fh-left-fill" class="fh-fill fh-home"></div></div>
+        </div>
+        <span class="fh-vs">FIGHT</span>
+        <div class="fh-side">
+          <span id="fh-right-name" class="fh-name">BONNIES</span>
+          <div class="fh-bar"><div id="fh-right-fill" class="fh-fill fh-away"></div></div>
+        </div>
+      </div>
 
       <div id="cine" class="hidden">
         <div class="cine-bar cine-top"></div>

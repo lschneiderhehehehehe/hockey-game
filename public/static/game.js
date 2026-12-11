@@ -1,7 +1,7 @@
 import * as THREE from 'three';
 // Resolved through the import map in the page <head> (see src/renderer.tsx)
-import { buildArena, roundedHalf } from './arena.js?v=11';
-import { deps, buildSkater, poseSkater, buildGoalie, poseGoalie, buildFPRig, poseFPRig } from './players.js?v=11';
+import { buildArena, roundedHalf } from './arena.js?v=12';
+import { deps, buildSkater, poseSkater, buildGoalie, poseGoalie, buildFPRig, poseFPRig, poseFPFists } from './players.js?v=12';
 
 /* ======================================================================
    First-person hockey
@@ -368,10 +368,14 @@ function makeEntity(team, role, opts = {}) {
     pose: 'skate',
     extra: null,      // cutscene pose overrides
     hug: null,
+    fs: null,         // fight state (see Fights)
+    box: null,        // penalty box state
+    grudge: null,
     lift: 0,
     ...skillOf(!!opts.human),
     mesh: opts.goalie ? buildGoalie(team) : buildSkater(team),
   };
+  s.mesh.rotation.order = 'YXZ';
   s.mesh.visible = !s.human; // the human sees through their own eyes
   scene.add(s.mesh);
   placeAtSpot(s);
@@ -404,6 +408,7 @@ function placeAtSpot(s) {
 const benchers = [];
 
 function buildRoster(mode) {
+  resetFights();
   for (const s of [...skaters, ...goalies]) scene.remove(s.mesh);
   for (const b of benchers) scene.remove(b.mesh);
   skaters.length = 0;
@@ -444,7 +449,7 @@ function buildBenchPlayers() {
 
 function updateBenchers(t) {
   for (const b of benchers) {
-    const cheering = b.team === 'home' && crowd.cheer > 0;
+    const cheering = (b.team === 'home' && crowd.cheer > 0) || game.phase === 'fight';
     if (!cheering && !b.dirty && !b.cheering) continue;
     b.cheering = cheering;
     b.dirty = false;
@@ -457,7 +462,7 @@ function updateBenchers(t) {
 }
 
 function faceoff() {
-  for (const s of skaters) placeAtSpot(s);
+  for (const s of skaters) if (!s.box) placeAtSpot(s);
   for (const g of goalies) placeAtSpot(g);
   puck.carrier = null;
   puck.passer = null;
@@ -647,7 +652,7 @@ function nearestOf(list, x, z) {
 function nearestEnemyDist(m) {
   let best = Infinity;
   for (const o of [...skaters, ...goalies]) {
-    if (o.team !== m.team) best = Math.min(best, dist(o, m));
+    if (o.team !== m.team && !o.box) best = Math.min(best, dist(o, m));
   }
   return best;
 }
@@ -655,7 +660,7 @@ function nearestEnemyDist(m) {
 function nearestEnemy(s) {
   let best = { o: null, d: Infinity };
   for (const o of [...skaters, ...goalies]) {
-    if (o.team === s.team) continue;
+    if (o.team === s.team || o.box) continue;
     const d = dist(o, s);
     if (d < best.d) best = { o, d };
   }
@@ -688,7 +693,7 @@ function updateAI(s, dt) {
   }
 
   // The human is not AI-controlled, so AI teammates pick the chaser among themselves
-  const mates = skaters.filter((m) => m.team === s.team && !m.human);
+  const mates = skaters.filter((m) => m.team === s.team && !m.human && !m.box);
   if (!puck.carrier && nearestOf(mates, puck.x, puck.z) === s) {
     steer(s, puck.x + puck.vx * 0.3, puck.z + puck.vz * 0.3, 8.5, dt);
     return;
@@ -711,6 +716,7 @@ function separate() {
     for (let j = i + 1; j < skaters.length; j++) {
       const a = skaters[i];
       const b = skaters[j];
+      if (a.box || b.box) continue;
       const dx = b.x - a.x;
       const dz = b.z - a.z;
       const d = Math.hypot(dx, dz);
@@ -784,7 +790,7 @@ function checkPickup() {
   let best = null;
   let bd = 1.4;
   for (const s of skaters) {
-    if (s.cool > 0) continue;
+    if (s.cool > 0 || s.box || s.fs) continue;
     const d = dist(s, puck);
     if (d < bd) { bd = d; best = s; }
   }
@@ -795,7 +801,7 @@ function checkSteal(dt) {
   const c = puck.carrier;
   if (!c) return;
   for (const s of skaters) {
-    if (s.team === c.team || s.human) continue;
+    if (s.team === c.team || s.human || s.box) continue;
     // Computer carriers hang on to the puck better than the human does
     if (dist(s, c) < 1.2 && Math.random() < (c.human ? 0.35 : 0.22) * dt) {
       transfer(s);
@@ -805,13 +811,16 @@ function checkSteal(dt) {
 }
 
 function pokeCheck() {
-  if (!playable() || me.pokeCd > 0 || me.swing) return;
+  if (!playable() || me.pokeCd > 0 || me.swing || me.fs || me.box) return;
   me.pokeCd = 0.9;
   // The stick sweeps out along the ice; the check lands when it reaches the puck carrier
   startSwing(me, 'poke', () => {
     const c = puck.carrier;
     if (!c || c.team === me.team) return;
-    if (dist(me, c) < 2.4 && Math.random() < 0.55) transfer(me);
+    if (dist(me, c) < 2.4 && Math.random() < 0.55) {
+      transfer(me);
+      c.grudge = { who: me, t: 8 };
+    }
   });
 }
 
@@ -839,7 +848,7 @@ function tryPass(s) {
   let best = null;
   let bestScore = -Infinity;
   for (const m of skaters) {
-    if (m === s || m.team !== s.team) continue;
+    if (m === s || m.team !== s.team || m.box) continue;
     const d = dist(m, s);
     if (d < 4 || d > 32) continue;
     const open = Math.min(nearestEnemyDist(m), 7);
@@ -858,7 +867,7 @@ function humanPass() {
   let best = null;
   let bestScore = Infinity;
   for (const m of skaters) {
-    if (m === me || m.team !== me.team) continue;
+    if (m === me || m.team !== me.team || m.box) continue;
     const dx = m.x - me.x;
     const dz = m.z - me.z;
     const d = Math.hypot(dx, dz);
@@ -1156,7 +1165,7 @@ function updateIntro(dt) {
 }
 
 function startCelebration(scorer) {
-  const mates = skaters.filter((s) => s.team === 'home' && s !== scorer);
+  const mates = skaters.filter((s) => s.team === 'home' && s !== scorer && !s.box);
   // the huddle forms where the goal was scored, kept clear of the boards and the net
   const spot = { x: scorer.x, z: scorer.z };
   constrainToRink(spot, 4.5);
@@ -1168,7 +1177,7 @@ function startCelebration(scorer) {
     const a = base + (i * Math.PI * 2) / mates.length;
     return { x: spot.x + Math.cos(a) * R, z: spot.z + Math.sin(a) * R, arrived: false };
   });
-  for (const e of [...skaters, ...goalies]) { e.sk = REST; e.extra = null; e.swing = null; e.hop = 0; }
+  for (const e of [...skaters, ...goalies]) { if (e.box) continue; e.sk = REST; e.extra = null; e.swing = null; e.hop = 0; }
   for (const e of skaters) if (e.team !== 'home') { e.vx = 0; e.vz = 0; }
   puck.carrier = null;
   cut = { type: 'celebrate', t: 0, dur: 6.0, skippable: true, scorer, mates, slots, spot, camA: 0 };
@@ -1228,7 +1237,7 @@ function endCutscene() {
   cut = null;
   setCine(false);
   hideTitle();
-  for (const e of [...skaters, ...goalies]) { e.extra = null; e.hop = 0; e.sk = REST; }
+  for (const e of [...skaters, ...goalies]) { if (e.box) continue; e.extra = null; e.hop = 0; e.sk = REST; }
   if (me) me.mesh.visible = false;
   camera.fov = 75;
   camera.updateProjectionMatrix();
@@ -1243,6 +1252,401 @@ function endCutscene() {
 
 function skipCutscene() {
   if (cut && cut.skippable) endCutscene();
+}
+
+
+/* ---------------- Fights ---------------- */
+// G drops the gloves with the nearest opponent (or the computer players pick a fight after
+// a hard check). Play stops, sticks and gloves come off, and the two trade punches until one
+// is knocked out or the linesmen step in. Both fighters then serve a major in their penalty box.
+const FIGHT = { reach: 1.85, gap: 1.3, dropT: 0.9, maxT: 30, punchDur: 0.36, hitT: 0.18, boxTime: 15 };
+const ROLE_NAME = { C: 'center', W1: 'winger', W2: 'winger', D1: 'defenseman', D2: 'defenseman' };
+const FP_L = new THREE.Vector3();
+const FP_R = new THREE.Vector3();
+const WIN_R = new THREE.Vector3(0.3, 2.1, -0.1);
+const DOWN_L = new THREE.Vector3(-0.5, 0.95, 0.05);
+const DOWN_R = new THREE.Vector3(0.5, 0.95, 0.05);
+const BOX_SIT = { mode: 'sit', lift: 1.15, raiseY: -0.42, yaw: 0.15 };
+let fight = null;
+let blocking = false;
+const nm = (s) => (s.human ? 'You' : `${s.team === 'home' ? 'Cardinals' : 'Bonnies'} ${ROLE_NAME[s.role] || 'skater'}`);
+
+function resetFights() {
+  if (fight) for (const p of fight.props) scene.remove(p);
+  fight = null;
+  blocking = false;
+  $('fight-hud').classList.add('hidden');
+  $('penalty-tag').classList.add('hidden');
+  setFade(0);
+}
+
+function dropStick(s) {
+  const g = new THREE.Group();
+  const shaft = mk(new THREE.BoxGeometry(0.035, 0.035, 1.5), M(0x15181d));
+  const blade = mk(new THREE.BoxGeometry(0.04, 0.1, 0.34), M(0x0f1115));
+  blade.position.set(0, 0.03, 0.7);
+  g.add(shaft, blade);
+  const a = s.h + (Math.random() < 0.5 ? 1 : -1) * (1.2 + Math.random() * 0.8);
+  g.position.set(s.x + Math.cos(a) * 0.9, 0.03, s.z + Math.sin(a) * 0.9);
+  g.rotation.y = Math.random() * Math.PI;
+  scene.add(g);
+  return g;
+}
+
+function startFight(a, b) {
+  if (fight || !a || !b || a.box || b.box || a.fs || b.fs || a.isGoalie || b.isGoalie) return false;
+  for (const [s, o] of [[a, b], [b, a]]) {
+    s.fs = {
+      foe: o, hp: 100, cd: 0.6, pt: -1, hand: 0, hit: false, block: false, blockT: 0, reacted: false,
+      stag: 0, fall: 0, win: 0, thinkT: rand(0.5, 0.9), strafe: Math.random() < 0.5 ? 1 : -1, strafeT: rand(0.6, 1.4),
+      bob: rand(0, 6), hl: new THREE.Vector3(), hr: new THREE.Vector3(),
+    };
+    s.swing = null;
+    s.carryT = 0;
+    s.vx = 0;
+    s.vz = 0;
+    s.extra = { mode: 'stand', hideStick: true, bare: true, yaw: 0, lift: 0, reach: 0, raiseY: 0, twist: 0, leanAdd: 0, handL: s.fs.hl, handR: s.fs.hr };
+  }
+  puck.carrier = null;
+  puck.vx = 0; puck.vz = 0; puck.vy = 0; puck.y = 0;
+  charging = false;
+  charge = 0;
+  game.phase = 'fight';
+  fight = { a, b, t: 0, stage: 'drop', stageT: 0, winner: null, loser: null, noKO: false, props: [dropStick(a), dropStick(b)] };
+  const home = a.team === 'home' ? a : b;
+  const away = home === a ? b : a;
+  $('fh-left-name').textContent = nm(home).toUpperCase();
+  $('fh-right-name').textContent = nm(away).toUpperCase();
+  $('fight-hud').classList.remove('hidden');
+  showBanner(`FIGHT!  ${nm(a)} vs ${nm(b)}`, 2.4);
+  return true;
+}
+
+function humanFight() {
+  if (!playable()) return;
+  if (game.mode !== 'game') { showBanner('Start a game to fight', 1.2); return; }
+  if (game.phase !== 'play' || fight || me.box) return;
+  let best = null;
+  let bd = 7;
+  for (const o of skaters) {
+    if (o.team === me.team || o.box || o.isGoalie) continue;
+    const d = dist(o, me);
+    if (d < bd) { bd = d; best = o; }
+  }
+  if (best) startFight(me, best);
+  else showBanner('Nobody close enough to fight', 1.1);
+}
+
+function humanPunch() {
+  if (me && me.fs && fight) startPunch(me);
+}
+
+function startPunch(s) {
+  const fs = s.fs;
+  if (!fight || fight.stage !== 'brawl' || fs.pt >= 0 || fs.cd > 0 || fs.stag > 0 || fs.block || fs.fall > 0.05) return;
+  fs.pt = 0;
+  fs.hit = false;
+  fs.hand ^= 1;
+  fs.cd = 0.36;
+}
+
+function landPunch(s, o) {
+  const d = dist(s, o);
+  const toFoe = Math.atan2(o.z - s.z, o.x - s.x);
+  if (d > FIGHT.reach || Math.abs(wrapAngle(toFoe - s.h)) > 0.9) return; // whiffed
+  const ofs = o.fs;
+  if (ofs.fall > 0.05) return;
+  const blocked = ofs.block || ofs.blockT > 0;
+  let dmg = s.human ? rand(6, 9.5) : rand(6, 10);
+  if (blocked) dmg *= 0.2;
+  ofs.hp = Math.max(0, ofs.hp - dmg);
+  ofs.stag = blocked ? 0.1 : 0.34;
+  const ux = (o.x - s.x) / (d || 1);
+  const uz = (o.z - s.z) / (d || 1);
+  o.x += ux * (blocked ? 0.06 : 0.28);
+  o.z += uz * (blocked ? 0.06 : 0.28);
+  if (o.human && !blocked) {
+    const el = $('hit-flash');
+    el.classList.remove('on');
+    void el.offsetWidth;
+    el.classList.add('on');
+  }
+}
+
+function moveToward(s, tx, tz, speed, dt) {
+  const dx = tx - s.x;
+  const dz = tz - s.z;
+  const d = Math.hypot(dx, dz);
+  if (d < 1e-4) return;
+  const st = Math.min(d, speed * dt);
+  s.x += (dx / d) * st;
+  s.z += (dz / d) * st;
+}
+
+function poseFighter(s, f) {
+  const fs = s.fs;
+  const e = s.extra;
+  const hl = fs.hl;
+  const hr = fs.hr;
+  let lean = 0.12;
+  let twist = 0;
+  const bob = Math.sin(f.t * 7 + fs.bob) * 0.02;
+  hl.set(-0.17, 1.5 + bob, -0.42);
+  hr.set(0.17, 1.5 - bob, -0.42);
+  if (fs.block) { hl.set(-0.11, 1.58, -0.37); hr.set(0.11, 1.58, -0.37); lean = 0.22; }
+  if (fs.pt >= 0) {
+    const u = Math.min(1, fs.pt / FIGHT.punchDur);
+    const k = Math.sin(Math.PI * u);
+    const sg = fs.hand ? 1 : -1;
+    (fs.hand ? hr : hl).set(sg * (0.17 - 0.12 * k), 1.5 - 0.06 * k, -0.42 - 0.4 * k);
+    twist = sg * 0.6 * k;
+    lean += 0.1 * k;
+  }
+  if (fs.stag > 0) {
+    const k = fs.stag / 0.34;
+    lean -= 0.3 * k;
+    twist += Math.sin(f.t * 40) * 0.1 * k;
+    hl.y -= 0.18 * k;
+    hr.y -= 0.18 * k;
+  }
+  if (fs.win > 0) hr.lerp(WIN_R, fs.win);
+  if (fs.fall > 0.05) { hl.lerp(DOWN_L, fs.fall); hr.lerp(DOWN_R, fs.fall); }
+  e.leanAdd = lean;
+  e.twist = twist;
+}
+
+// Where the first-person fists go (relative to your eyes)
+function fpFistTargets(fs, L, R) {
+  L.set(-0.3, -0.36, -0.72);
+  R.set(0.3, -0.36, -0.72);
+  if (fs.block) { L.set(-0.17, -0.08, -0.7); R.set(0.17, -0.08, -0.7); }
+  if (fs.pt >= 0) {
+    const k = Math.sin(Math.PI * Math.min(1, fs.pt / FIGHT.punchDur));
+    const sg = fs.hand ? 1 : -1;
+    (fs.hand ? R : L).set(sg * (0.3 - 0.26 * k), -0.36 + 0.16 * k, -0.72 - 0.42 * k);
+  }
+  if (fs.stag > 0) { L.y -= 0.12; R.y -= 0.12; }
+  if (fs.fall > 0.05) { L.y -= 0.4 * fs.fall; R.y -= 0.4 * fs.fall; }
+  if (fs.win > 0) { R.y += 0.5 * fs.win; R.z += 0.1 * fs.win; }
+}
+
+function fighterStep(s, o, dt, f) {
+  const fs = s.fs;
+  fs.cd -= dt;
+  fs.stag = Math.max(0, fs.stag - dt);
+  fs.blockT = Math.max(0, fs.blockT - dt);
+  const down = fs.fall > 0.05;
+  const want = Math.atan2(o.z - s.z, o.x - s.x);
+  const diff = wrapAngle(want - s.h);
+  if (!s.human) s.h += clamp(diff, -9 * dt, 9 * dt);
+  else if (!down && f.stage !== 'ko') s.h += clamp(diff, -3.2 * dt, 3.2 * dt); // soft aim assist
+
+  if (f.stage === 'brawl' && !down) {
+    const d = dist(s, o);
+    const ux = (o.x - s.x) / (d || 1);
+    const uz = (o.z - s.z) / (d || 1);
+    if (s.human) {
+      const fw = dirOf(s.h);
+      const mv = (keys.w ? 1 : 0) - (keys.s ? 1 : 0);
+      const sd = (keys.d ? 1 : 0) - (keys.a ? 1 : 0);
+      s.x += (fw.x * mv - fw.z * sd) * 2.2 * dt;
+      s.z += (fw.z * mv + fw.x * sd) * 2.2 * dt;
+    } else if (fs.stag <= 0) {
+      fs.strafeT -= dt;
+      if (fs.strafeT <= 0) { fs.strafeT = rand(0.7, 1.6); fs.strafe = Math.random() < 0.5 ? 1 : -1; }
+      let adv = 0;
+      if (d > 1.55) adv = 2.4;
+      else if (d < 1.05) adv = -1.4;
+      s.x += (ux * adv - uz * fs.strafe * 0.7) * dt;
+      s.z += (uz * adv + ux * fs.strafe * 0.7) * dt;
+    }
+    // keep the pair within arm's length of each other
+    const d2 = dist(s, o);
+    if (d2 > 3) { s.x = o.x + (s.x - o.x) * (3 / d2); s.z = o.z + (s.z - o.z) * (3 / d2); }
+    if (!s.human) {
+      // react to an incoming punch, otherwise pick moments to throw one
+      const op = o.fs.pt;
+      if (op >= 0 && op < 0.1) {
+        if (!fs.reacted) { fs.reacted = true; if (Math.random() < 0.3) fs.blockT = 0.5; }
+      } else if (op < 0) fs.reacted = false;
+      fs.thinkT -= dt;
+      if (fs.thinkT <= 0 && fs.blockT <= 0) {
+        fs.thinkT = rand(0.45, 0.8);
+        if (d < FIGHT.reach - 0.1) startPunch(s);
+      }
+    }
+  }
+  fs.block = s.human ? (blocking || keys.shift) && fs.pt < 0 && !down : fs.blockT > 0;
+
+  if (fs.pt >= 0) {
+    fs.pt += dt;
+    if (!fs.hit && fs.pt >= FIGHT.hitT) { fs.hit = true; landPunch(s, o); }
+    if (fs.pt >= FIGHT.punchDur) fs.pt = -1;
+  }
+  constrainToRink(s, 1.2);
+  const net = pushOutOfNet(s, NET_CLEAR);
+  if (net) slideAlong(s, net.nx, net.nz);
+}
+
+function beginKO(f, timeout) {
+  f.stage = 'ko';
+  f.stageT = 0;
+  const { a, b } = f;
+  a.fs.pt = b.fs.pt = -1;
+  a.fs.block = b.fs.block = false;
+  a.fs.blockT = b.fs.blockT = 0;
+  if (timeout) {
+    f.noKO = true;
+    f.winner = a.fs.hp >= b.fs.hp ? a : b;
+    f.loser = f.winner === a ? b : a;
+    showBanner('The linesmen break it up', 2.0);
+  } else {
+    f.loser = a.fs.hp <= 0 ? a : b;
+    f.winner = f.loser === a ? b : a;
+    const W = f.winner;
+    showBanner(f.loser.human ? 'KNOCKED OUT!' : `KO!  ${W.human ? 'You win' : nm(W) + ' wins'}`, 2.4);
+    if (f.loser.human) setFade(0.65);
+  }
+  crowd.cheer = 4;
+}
+
+function updateFight(dt) {
+  const f = fight;
+  f.t += dt;
+  f.stageT += dt;
+  const { a, b } = f;
+  crowd.cheer = Math.max(crowd.cheer, 1);
+  const cx = (a.x + b.x) / 2;
+  const cz = (a.z + b.z) / 2;
+  // everyone else stops and watches
+  for (const s of skaters) {
+    if (s.fs || s.box || s.human) continue;
+    s.vx = 0;
+    s.vz = 0;
+    s.h += clamp(wrapAngle(Math.atan2(cz - s.z, cx - s.x) - s.h), -4 * dt, 4 * dt);
+  }
+  if (f.stage === 'drop') {
+    // step in, drop the gloves and sticks
+    const d = dist(a, b) || 1;
+    const ux = (b.x - a.x) / d;
+    const uz = (b.z - a.z) / d;
+    moveToward(a, cx - ux * FIGHT.gap / 2, cz - uz * FIGHT.gap / 2, 3.5, dt);
+    moveToward(b, cx + ux * FIGHT.gap / 2, cz + uz * FIGHT.gap / 2, 3.5, dt);
+    if (f.stageT > FIGHT.dropT) { f.stage = 'brawl'; f.stageT = 0; showBanner('FIGHT!', 0.8); }
+  }
+  fighterStep(a, b, dt, f);
+  fighterStep(b, a, dt, f);
+
+  if (f.stage === 'brawl') {
+    if (a.fs.hp <= 0 || b.fs.hp <= 0) beginKO(f, false);
+    else if (f.t > FIGHT.maxT) beginKO(f, true);
+  } else if (f.stage === 'ko') {
+    const L = f.loser;
+    const W = f.winner;
+    if (!f.noKO) {
+      L.fs.fall = clamp(f.stageT > 2.0 ? L.fs.fall - 2 * dt : L.fs.fall + 4 * dt, 0, 1);
+      W.fs.win = Math.min(1, W.fs.win + 3 * dt);
+    }
+    if (f.stageT > (f.noKO ? 1.4 : 2.7)) { endFight(); return; }
+  }
+  poseFighter(a, f);
+  poseFighter(b, f);
+  const home = a.team === 'home' ? a : b;
+  const away = home === a ? b : a;
+  $('fh-left-fill').style.width = `${Math.max(0, home.fs.hp)}%`;
+  $('fh-right-fill').style.width = `${Math.max(0, away.fs.hp)}%`;
+}
+
+function endFight() {
+  const { a, b, props } = fight;
+  for (const p of props) scene.remove(p);
+  $('fight-hud').classList.add('hidden');
+  setFade(0);
+  for (const s of [a, b]) {
+    s.fs = null;
+    s.extra = null;
+    s.hop = 0;
+    s.sk = REST;
+    sendToBox(s, FIGHT.boxTime);
+  }
+  fight = null;
+  game.fightCd = 12;
+  faceoff();
+  showBanner('Fighting majors', 2.4);
+}
+
+// Computer players pick fights after a hard poke check, and now and then when two rivals tangle
+function updateFightTriggers(dt) {
+  game.fightCd = Math.max(0, (game.fightCd || 0) - dt);
+  for (const s of skaters) {
+    if (s.grudge) { s.grudge.t -= dt; if (s.grudge.t <= 0) s.grudge = null; }
+  }
+  if (fight || game.mode !== 'game' || game.phase !== 'play' || game.fightCd > 0) return;
+  if (Math.hypot(puck.vx, puck.vz) > 9) return;
+  for (const a of skaters) {
+    if (a.team !== 'home' || a.box) continue;
+    for (const b of skaters) {
+      if (b.team !== 'away' || b.box) continue;
+      if (dist(a, b) > 2.3) continue;
+      const grudge = (a.grudge && a.grudge.who === b) || (b.grudge && b.grudge.who === a);
+      const rate = grudge ? 0.4 : a.human || b.human ? 0.004 : 0.012;
+      if (Math.random() < rate * dt) { startFight(a, b); return; }
+    }
+  }
+}
+
+/* ---- Penalty box ---- */
+function sendToBox(s, secs) {
+  const L = arena.layout.penalty.find((p) => (s.team === 'home') === p.x < 0);
+  const count = skaters.filter((o) => o.box && o.team === s.team).length;
+  s.box = { t: secs, bx: L.x, slot: L.x + [0, -1.2, 1.2][count % 3], seatZ: L.seatZ, stage: 'in1', sitK: 0 };
+  s.swing = null;
+  s.vx = 0;
+  s.vz = 0;
+  if (puck.carrier === s) puck.carrier = null;
+}
+
+function updateBox(s, dt) {
+  const b = s.box;
+  const hz = arena.layout.rinkZ;
+  const go = (tx, tz, v, tol) => {
+    if (Math.hypot(tx - s.x, tz - s.z) < tol) return true;
+    kinMove(s, tx, tz, v, dt, { turn: 7 });
+    return false;
+  };
+  if (b.stage === 'in1') {
+    if (go(b.bx, -(hz - 2), 6, 0.5)) b.stage = 'in2';
+  } else if (b.stage === 'in2') {
+    if (go(b.bx, -(hz + 0.9), 4, 0.4)) b.stage = 'in3';
+  } else if (b.stage === 'in3') {
+    if (go(b.slot, b.seatZ, 2.5, 0.2)) {
+      b.stage = 'sit';
+      s.h = Math.PI / 2;
+    }
+  } else if (b.stage === 'sit') {
+    s.vx = 0;
+    s.vz = 0;
+    s.x = b.slot;
+    s.z = b.seatZ;
+    if (game.phase === 'play') b.t -= dt;
+    if (b.t <= 0) { b.stage = 'out1'; s.extra = null; s.hop = 0; }
+  } else if (b.stage === 'out1') {
+    if (go(b.bx, -(hz + 0.9), 3, 0.4)) b.stage = 'out2';
+  } else if (b.stage === 'out2') {
+    if (go(b.bx, -(hz - 2.6), 5, 0.5)) {
+      s.box = null;
+      s.extra = null;
+      s.hop = 0;
+      s.cool = 0;
+      if (s.human) showBanner('Back on the ice', 1.2);
+      return;
+    }
+  }
+  b.sitK += ((b.stage === 'in3' || b.stage === 'sit' ? 1 : 0) - b.sitK) * Math.min(1, 6 * dt);
+  if (b.stage === 'sit') {
+    s.extra = BOX_SIT;
+    s.hop = 0.16;
+  }
 }
 
 /* ---------------- Game flow ---------------- */
@@ -1274,7 +1678,7 @@ function onGoal(team) {
     if (team === 'home') {
       // Cardinals goal: cut to the team celebration
       const shooter = puck.passer && puck.passer.team === 'home' && !puck.passer.isGoalie ? puck.passer : null;
-      const homeSk = skaters.filter((x) => x.team === 'home');
+      const homeSk = skaters.filter((x) => x.team === 'home' && !x.box);
       startCelebration(shooter || nearestOf(homeSk, RINK.goalX, 0) || me);
       game.phaseT = 999;
       showBanner('GOAL! CARDINALS', 3.0);
@@ -1413,6 +1817,7 @@ function startGame() {
   game.period = 1;
   game.clock = PERIOD_LENGTH;
   game.score = { home: 0, away: 0 };
+  game.fightCd = 20;
   buildRoster('game');
   beginSession('GAME');
   startIntro();
@@ -1493,6 +1898,10 @@ function renderChecklist() {
 }
 
 function renderHUD() {
+  const pt = $('penalty-tag');
+  const boxed = me && me.box && me.box.stage !== 'out1' ? me.box : null;
+  pt.classList.toggle('hidden', !boxed);
+  if (boxed) pt.textContent = `PENALTY BOX \u00b7 FIGHTING MAJOR \u00b7 ${formatClock(boxed.t)}`;
   const isGame = game.mode === 'game';
   $('hud-game').classList.toggle('hidden', !isGame);
   $('hud-checklist').classList.toggle('hidden', isGame);
@@ -1533,7 +1942,7 @@ function requestLock() {
 }
 
 function startCharge() {
-  if (playable()) charging = true;
+  if (playable() && !me.fs && !me.box) charging = true;
 }
 
 function releaseCharge() {
@@ -1542,7 +1951,7 @@ function releaseCharge() {
   const wind = Math.max(0.2, Math.min(1, charge));
   const power = Math.max(0.12, charge);
   charge = 0;
-  if (!playable() || me.swing) return;
+  if (!playable() || me.swing || me.fs || me.box) return;
   if (puck.carrier === me) {
     const lift = keys.q ? 1 : 0;
     startSwing(me, 'shot', () => {
@@ -1566,9 +1975,10 @@ function bindInput() {
       case 'KeyD': keys.d = true; break;
       case 'ShiftLeft':
       case 'ShiftRight': keys.shift = true; break;
-      case 'Space': if (!e.repeat) startCharge(); break;
+      case 'Space': if (!e.repeat) { if (me && me.fs) humanPunch(); else startCharge(); } break;
       case 'KeyE': if (!e.repeat) humanPass(); break;
       case 'KeyF': if (!e.repeat) pokeCheck(); break;
+      case 'KeyG': if (!e.repeat) humanFight(); break;
       case 'KeyQ': keys.q = true; break;
       case 'Enter':
         if (!e.repeat && game.mode === 'practice' && game.practiceDone && playable()) startGame();
@@ -1597,10 +2007,11 @@ function bindInput() {
       requestLock();
       return;
     }
-    if (e.button === 0) startCharge();
-    if (e.button === 2 && playable()) humanPass();
+    if (e.button === 0) { if (me && me.fs) humanPunch(); else startCharge(); }
+    if (e.button === 2) { blocking = true; if (playable() && !(me && me.fs)) humanPass(); }
   });
   document.addEventListener('mouseup', (e) => {
+    if (e.button === 2) blocking = false;
     if (e.button === 0) releaseCharge();
   });
   document.addEventListener('contextmenu', (e) => e.preventDefault());
@@ -1638,6 +2049,10 @@ function animateSkater(s) {
   s.mesh.position.set(s.x, bodyY + (s.hop || 0), s.z);
   // Lean into lateral motion (carving)
   s.mesh.rotation.set(0, faceRot(s.h), clamp(-(s.vs || 0) * 0.03, -0.3, 0.3));
+  if (s.fs && s.fs.fall > 0) {
+    s.mesh.rotation.x = s.fs.fall * 1.5;
+    s.mesh.position.y += s.fs.fall * 0.2;
+  }
 }
 
 // Goalie pose: in the butterfly the pads fold out to the sides and the body drops between them
@@ -1663,18 +2078,36 @@ function syncMeshes() {
     }
     return;
   }
-  fpRig.group.visible = true;
-  fpView.visible = true;
+  const fs = me.fs;
+  const boxed = !!me.box;
+  fpRig.group.visible = !boxed;
+  fpView.visible = !boxed;
   const sp = Math.hypot(me.vx, me.vz);
   const phase = me.phase || 0;
   const bob = Math.abs(Math.sin(phase * 2)) * 0.03 * clamp(sp / 12, 0, 1);
-  camera.position.set(me.x, EYE_HEIGHT + bob, me.z);
-  camera.rotation.set(pitch, faceRot(me.h), clamp((me.vs || 0) * 0.006, -0.06, 0.06));
+  let eye = EYE_HEIGHT;
+  if (boxed) eye = mixn(EYE_HEIGHT, 1.2, me.box.sitK);
+  if (fs) eye = mixn(EYE_HEIGHT, 0.45, fs.fall);
+  const camPitch = pitch + (fs ? fs.fall * 1.1 : 0);
+  camera.position.set(me.x, eye + bob, me.z);
+  camera.rotation.set(camPitch, faceRot(me.h), clamp((me.vs || 0) * 0.006, -0.06, 0.06));
+  if (fs && fs.stag > 0) {
+    // getting hit rattles the view
+    const k = fs.stag / 0.34;
+    camera.rotation.z += (Math.random() - 0.5) * 0.14 * k;
+    camera.rotation.x += (Math.random() - 0.5) * 0.08 * k;
+    camera.position.x += (Math.random() - 0.5) * 0.08 * k;
+  }
   // Your arms and stick hang from your shoulders and turn with your body (not your head)
   const k = me.sk || REST;
-  fpRig.group.position.set(me.x, EYE_HEIGHT + bob, me.z);
+  fpRig.group.position.set(me.x, eye + bob, me.z);
   fpRig.group.rotation.set(0, faceRot(me.h), 0);
-  poseFPRig(fpRig, k.yaw, k.lift, k.reach, k.raiseY, k.twist);
+  if (fs) {
+    fpFistTargets(fs, FP_L, FP_R);
+    poseFPFists(fpRig, FP_L, FP_R);
+  } else {
+    poseFPRig(fpRig, k.yaw, k.lift, k.reach, k.raiseY, k.twist);
+  }
   // First-person skates step forward and back with each stride
   const swing = Math.sin(phase) * (me.amp || 0) * 0.8;
   fpSkates[0].position.z = -0.55 - swing;
@@ -1692,7 +2125,10 @@ function simulate(dt) {
   const frozen = game.phase !== 'play';
 
   for (const s of skaters) {
+    if (s.box) { updateBox(s, dt); continue; }
+    if (s.fs) continue; // fighters are driven by updateFight
     if (frozen) {
+      if (s.human && game.phase === 'fight') { updateHuman(s, dt); continue; }
       s.vx = 0;
       s.vz = 0;
       continue;
@@ -1701,6 +2137,8 @@ function simulate(dt) {
     else if (game.mode === 'practice') updatePartner(s, dt);
     else updateAI(s, dt);
   }
+  if (fight) updateFight(dt);
+  updateFightTriggers(dt);
   for (const g of goalies) updateGoalie(g, dt);
   separate();
   updateSticks(dt);
@@ -1822,6 +2260,8 @@ const INTRO_HTML = `
     <li><b>Hold Space / Left Click</b> charge a shot, release to fire</li>
     <li><b>E</b> pass &nbsp; <b>Right Click</b> pass &nbsp; <b>F</b> poke check</li>
     <li><b>Hold Q</b> while you release a shot to lift it</li>
+    <li><b>G</b> drop the gloves and fight a nearby opponent</li>
+    <li>In a fight: <b>Left Click / Space</b> punch &nbsp; <b>Hold Right Click / Shift</b> block</li>
     <li><b>Shift</b> sprint &nbsp; <b>Esc</b> pause</li>
   </ul>`;
 
@@ -1875,6 +2315,22 @@ window.hockey = {
     goalie: (i, d) => { goalies[i].drop = d; },
     swing: (kind) => { if (kind === 'shot') startSwing(me, 'shot', null, 1, 0); else startSwing(me, kind, null); },
     seek: (t) => { if (cut) cut.t = t; },
+    sim: (sec) => { const n = Math.round(sec * 30); for (let i = 0; i < n; i++) simulate(1 / 30); },
+    fight: (foeIdx = 0) => {
+      const foes = skaters.filter((x) => x.team === 'away' && !x.box);
+      const foe = foes[foeIdx] || foes[0];
+      me.x = foe.x - 2.5; me.z = foe.z; me.h = 0;
+      return startFight(me, foe);
+    },
+    fightState: () => (fight ? { stage: fight.stage, t: +fight.t.toFixed(2), a: Math.round(fight.a.fs ? fight.a.fs.hp : -1), b: Math.round(fight.b.fs ? fight.b.fs.hp : -1) } : null),
+    punch: () => humanPunch(),
+    setHp: (who, v) => { const f = who === 'me' ? me.fs : me.fs && me.fs.foe.fs; if (f) f.hp = v; },
+    boxState: () => skaters.filter((x) => x.box).map((x) => ({ team: x.team, human: x.human, stage: x.box.stage, t: +x.box.t.toFixed(1), x: +x.x.toFixed(1), z: +x.z.toFixed(1) })),
+    foeFight: () => {
+      const a = skaters.find((x) => x.team === 'home' && !x.human && !x.box);
+      const b = skaters.find((x) => x.team === 'away' && !x.box);
+      return startFight(a, b);
+    },
     ff: (sec) => { const n = Math.round(sec * 30); for (let i = 0; i < n && cut; i++) updateCutscene(1 / 30); },
     frozen: () => goalies.map((g) => +g.freeze.toFixed(2)),
   },
