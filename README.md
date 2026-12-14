@@ -10,6 +10,7 @@ First-person Three.js hockey game on Hono + Cloudflare Pages.
 - Goalie butterfly: thighs and shins fold out and under the body
 - Cutscenes: team intro (both teams skate out of their tunnels), and a Cardinals goal hug celebration. Skip with Enter / Space / click.
 - Fights: press **G** near an opponent to drop the gloves (sticks and gloves come off, bare fists). Left click / Space punches, hold right click / Shift blocks. Health bars show at the top; a knockout drops the loser, or the linesmen break it up after 30 s. Computer players also start fights (more likely after you poke-check them), including NPC vs NPC. Both fighters then serve a 15 s fighting major in their team's penalty box, and the game restarts with a faceoff.
+- Realism: synthesized sound (skate scrape, stick/puck shots and passes, boards, goal net, saves, body-check thuds, punches, referee whistle, goal horn, crowd ambience and roars; spatial volume/pan by distance). Press **M** to mute. Body checks: skaters colliding at speed knock each other back, can jar the puck loose, shake the camera and fire the crowd up. Ice spray particles on hockey stops, shots and board hits.
 - Practice mode and full game mode
 
 ## Files

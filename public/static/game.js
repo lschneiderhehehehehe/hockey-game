@@ -1,7 +1,8 @@
 import * as THREE from 'three';
 // Resolved through the import map in the page <head> (see src/renderer.tsx)
-import { buildArena, roundedHalf } from './arena.js?v=12';
-import { deps, buildSkater, poseSkater, buildGoalie, poseGoalie, buildFPRig, poseFPRig, poseFPFists } from './players.js?v=12';
+import { buildArena, roundedHalf } from './arena.js?v=13';
+import * as audio from './audio.js?v=13';
+import { deps, buildSkater, poseSkater, buildGoalie, poseGoalie, buildFPRig, poseFPRig, poseFPFists } from './players.js?v=13';
 
 /* ======================================================================
    First-person hockey
@@ -71,6 +72,65 @@ const formatClock = (t) => {
   const s = Math.max(0, Math.ceil(t));
   return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
 };
+
+/* ---------------- Realism helpers: spatial sound, ice spray, impacts ---------------- */
+let camShake = 0;
+function at(x, z) {
+  // volume falls off with distance from the camera, pan follows its left/right side
+  const dx = x - camera.position.x;
+  const dz = z - camera.position.z;
+  const d = Math.hypot(dx, dz) || 1;
+  const yaw = camera.rotation.y;
+  const pan = (dx * Math.cos(yaw) - dz * Math.sin(yaw)) / d;
+  return { vol: clamp(1.25 - d / 48, 0.1, 1), pan: pan * clamp(d / 6, 0, 0.85) };
+}
+
+const SPRAY_N = 260;
+const spray = { pos: null, vel: null, life: null, i: 0, pts: null };
+function buildSpray() {
+  spray.pos = new Float32Array(SPRAY_N * 3);
+  spray.vel = new Float32Array(SPRAY_N * 3);
+  spray.life = new Float32Array(SPRAY_N);
+  for (let i = 0; i < SPRAY_N; i++) spray.pos[i * 3 + 1] = -50;
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.BufferAttribute(spray.pos, 3));
+  spray.pts = new THREE.Points(geo, new THREE.PointsMaterial({ color: 0xf2f8ff, size: 0.07, transparent: true, opacity: 0.85, depthWrite: false }));
+  spray.pts.frustumCulled = false;
+  scene.add(spray.pts);
+}
+// Throw up a puff of shaved ice: (x,z) origin, (dx,dz) unit direction the spray flies
+function emitSpray(x, z, dx, dz, n, speed) {
+  if (!spray.pts) return;
+  for (let k = 0; k < n; k++) {
+    const i = spray.i;
+    spray.i = (spray.i + 1) % SPRAY_N;
+    const sp = speed * (0.4 + Math.random() * 0.9);
+    const a = (Math.random() - 0.5) * 1.1;
+    const c = Math.cos(a);
+    const sn = Math.sin(a);
+    spray.pos[i * 3] = x + (Math.random() - 0.5) * 0.3;
+    spray.pos[i * 3 + 1] = 0.03 + Math.random() * 0.08;
+    spray.pos[i * 3 + 2] = z + (Math.random() - 0.5) * 0.3;
+    spray.vel[i * 3] = (dx * c - dz * sn) * sp;
+    spray.vel[i * 3 + 1] = 0.8 + Math.random() * 2.2;
+    spray.vel[i * 3 + 2] = (dx * sn + dz * c) * sp;
+    spray.life[i] = 0.35 + Math.random() * 0.45;
+  }
+}
+function updateSpray(dt) {
+  if (!spray.pts) return;
+  for (let i = 0; i < SPRAY_N; i++) {
+    if (spray.life[i] <= 0) { spray.pos[i * 3 + 1] = -50; continue; }
+    spray.life[i] -= dt;
+    spray.vel[i * 3 + 1] -= 9.8 * dt;
+    spray.pos[i * 3] += spray.vel[i * 3] * dt;
+    spray.pos[i * 3 + 1] = Math.max(0.01, spray.pos[i * 3 + 1] + spray.vel[i * 3 + 1] * dt);
+    spray.pos[i * 3 + 2] += spray.vel[i * 3 + 2] * dt;
+    spray.vel[i * 3] *= 0.97;
+    spray.vel[i * 3 + 2] *= 0.97;
+  }
+  spray.pts.geometry.attributes.position.needsUpdate = true;
+}
 
 /* ---------------- State ---------------- */
 let renderer, scene, camera, fpRig, fpView;
@@ -207,6 +267,7 @@ function initThree() {
   // not with the head pitch) so the blade stays on the ice when you look around.
   fpRig = buildFPRig(TEAMS.home.sleeve);
   scene.add(fpRig.group);
+  buildSpray();
   fpView = new THREE.Group();
   camera.add(fpView);
 
@@ -475,6 +536,7 @@ function faceoff() {
   game.phase = 'faceoff';
   game.phaseT = 1.2;
   showBanner('FACEOFF', 1.0);
+  audio.sfx.whistle();
 }
 
 /* ---------------- Movement ---------------- */
@@ -587,6 +649,12 @@ function updateHuman(s, dt) {
   if (braking) grip = SKATE.slideGrip;
   else if (side !== 0) grip = SKATE.strafeGrip;
   skatePhysics(s, dt, fwd, side * SKATE.sideThrust, { grip, maxFwd: SKATE.maxFwd * sprint });
+  // hockey stop: shaved ice flies out to the side
+  if (braking && vf > 4 && Math.random() < 0.7) {
+    const sd = Math.random() < 0.5 ? 1 : -1;
+    emitSpray(s.x, s.z, -f.z * sd, f.x * sd, 2, 2 + vf * 0.25);
+  }
+  s.braking = braking && vf > 3 ? 1 : 0;
 }
 
 // Steering for AI skaters and the practice partner: turn toward the target at a
@@ -711,6 +779,37 @@ function updateAI(s, dt) {
   steer(s, att * fx + puck.x * pushX, fz + puck.z * 0.35, 6.5, dt);
 }
 
+// Two skaters collide: a hard closing speed between rivals is a check. The faster skater
+// keeps some momentum, the other one is knocked back and stumbles; the puck can come loose.
+function bodyCheck(a, b, ux, uz) {
+  if (game.phase !== 'play' || a.fs || b.fs) return;
+  const rel = (a.vx - b.vx) * ux + (a.vz - b.vz) * uz; // > 0: closing
+  if (rel < 3.5 || a.hitCd > 0 || b.hitCd > 0) return;
+  const rivals = a.team !== b.team;
+  a.hitCd = b.hitCd = 0.5;
+  const str = clamp((rel - 3) / 10, 0.1, 1);
+  const sa = Math.hypot(a.vx, a.vz);
+  const sb = Math.hypot(b.vx, b.vz);
+  const [hitter, victim] = sa >= sb ? [a, b] : [b, a];
+  const sign = hitter === a ? 1 : -1;
+  victim.vx += ux * sign * rel * 0.55;
+  victim.vz += uz * sign * rel * 0.55;
+  hitter.vx *= 0.55;
+  hitter.vz *= 0.55;
+  if (rivals && rel > 7 && puck.carrier === victim && Math.random() < 0.6) {
+    const v = victim;
+    puck.carrier = null;
+    puck.passer = null;
+    puck.vx = v.vx * 0.8 + ux * sign * 3;
+    puck.vz = v.vz * 0.8 + uz * sign * 3;
+    v.cool = 0.7;
+  }
+  audio.sfx.hit(str, at((a.x + b.x) / 2, (a.z + b.z) / 2));
+  emitSpray((a.x + b.x) / 2, (a.z + b.z) / 2, ux * sign, uz * sign, Math.round(4 + 10 * str), 2 + 3 * str);
+  if (a.human || b.human) camShake = Math.max(camShake, 0.25 + 0.75 * str);
+  if (str > 0.55 && rivals) crowd.cheer = Math.max(crowd.cheer, 1.2);
+}
+
 function separate() {
   for (let i = 0; i < skaters.length; i++) {
     for (let j = i + 1; j < skaters.length; j++) {
@@ -726,6 +825,7 @@ function separate() {
         const uz = dz / d;
         a.x -= ux * push; a.z -= uz * push;
         b.x += ux * push; b.z += uz * push;
+        bodyCheck(a, b, ux, uz);
       }
     }
   }
@@ -740,6 +840,13 @@ function releasePuck(s, vx, vz, vy = 0) {
   puck.vy = vy;
   puck.y = vy > 0 ? 0.25 : 0; // a lifted shot starts off the ice (stick height)
   s.cool = 0.5;
+  {
+    const sp = Math.hypot(vx, vz);
+    const q = at(puck.x, puck.z);
+    if (sp > 19) audio.sfx.shot(clamp((sp - 12) / 22, 0, 1), q);
+    else audio.sfx.pass(q);
+    emitSpray(puck.x, puck.z, vx / (sp || 1), vz / (sp || 1), sp > 19 ? 5 : 2, 1.5);
+  }
   // Goalie reaction delay: a hard shot toward his net freezes him for a moment
   if (Math.hypot(vx, vz) > 9) {
     for (const g of goalies) {
@@ -939,7 +1046,10 @@ function updatePuck(dt) {
     const hit = pushOutOfNet(puck, 0);
     if (hit) {
       const vn = puck.vx * hit.nx + puck.vz * hit.nz;
-      if (vn < 0) { puck.vx -= 1.3 * vn * hit.nx; puck.vz -= 1.3 * vn * hit.nz; }
+      if (vn < 0) {
+        puck.vx -= 1.3 * vn * hit.nx; puck.vz -= 1.3 * vn * hit.nz;
+        audio.sfx.net(-vn, at(puck.x, puck.z));
+      }
     }
   }
 
@@ -950,6 +1060,10 @@ function updatePuck(dt) {
     if (vn > 0) {
       puck.vx -= 1.55 * vn * wall.nx;
       puck.vz -= 1.55 * vn * wall.nz;
+      if (vn > 2.5) {
+        audio.sfx.board(vn, at(puck.x, puck.z));
+        emitSpray(puck.x, puck.z, -wall.nx, -wall.nz, 3, 1.2);
+      }
     }
   }
 
@@ -959,6 +1073,7 @@ function updatePuck(dt) {
     if (Math.abs(puck.x - g.x) < 1.6 && Math.abs(puck.z - g.z) < 1.0 && puck.y < GOAL_H) {
       g.cool = 0.6;
       if (Math.random() < g.saveP) {
+        audio.sfx.save(at(g.x, g.z));
         const side = -Math.sign(g.x); // away from the goalie
         puck.x = g.x + side * 0.8;
         puck.vx = side * rand(6, 12);
@@ -1312,6 +1427,9 @@ function startFight(a, b) {
   charging = false;
   charge = 0;
   game.phase = 'fight';
+  audio.sfx.whistle();
+  audio.sfx.bell();
+  audio.sfx.roar(0.8, 3);
   fight = { a, b, t: 0, stage: 'drop', stageT: 0, winner: null, loser: null, noKO: false, props: [dropStick(a), dropStick(b)] };
   const home = a.team === 'home' ? a : b;
   const away = home === a ? b : a;
@@ -1360,6 +1478,8 @@ function landPunch(s, o) {
   let dmg = s.human ? rand(6, 9.5) : rand(6, 10);
   if (blocked) dmg *= 0.2;
   ofs.hp = Math.max(0, ofs.hp - dmg);
+  audio.sfx.punch(blocked ? 0.4 : 1, at(o.x, o.z));
+  if (o.human && !blocked) camShake = Math.max(camShake, 0.5);
   ofs.stag = blocked ? 0.1 : 0.34;
   const ux = (o.x - s.x) / (d || 1);
   const uz = (o.z - s.z) / (d || 1);
@@ -1666,6 +1786,8 @@ function onGoal(team) {
   puck.y = 0;
   puck.vz = 0;
   game.phase = 'goal';
+  audio.sfx.horn();
+  audio.sfx.roar(team === 'home' ? 1 : 0.6, 3.5);
   if (game.mode === 'practice') {
     game.goals++;
     game.phaseT = 1.2;
@@ -1966,6 +2088,8 @@ function releaseCharge() {
 
 function bindInput() {
   document.addEventListener('keydown', (e) => {
+    audio.unlock();
+    if (e.code === 'KeyM' && !e.repeat) { const m = audio.toggleMute(); showBanner(m ? 'Sound off' : 'Sound on', 0.9); }
     if (e.code === 'Space') e.preventDefault();
     if (cut && !e.repeat && (e.code === 'Enter' || e.code === 'Space')) { skipCutscene(); return; }
     switch (e.code) {
@@ -1998,6 +2122,7 @@ function bindInput() {
     }
   });
   document.addEventListener('mousedown', (e) => {
+    audio.unlock();
     if (cut) {
       if (document.pointerLockElement) skipCutscene();
       else requestLock();
@@ -2091,6 +2216,11 @@ function syncMeshes() {
   const camPitch = pitch + (fs ? fs.fall * 1.1 : 0);
   camera.position.set(me.x, eye + bob, me.z);
   camera.rotation.set(camPitch, faceRot(me.h), clamp((me.vs || 0) * 0.006, -0.06, 0.06));
+  if (camShake > 0.01) {
+    camera.rotation.z += (Math.random() - 0.5) * 0.1 * camShake;
+    camera.rotation.x += (Math.random() - 0.5) * 0.07 * camShake;
+    camera.position.y += (Math.random() - 0.5) * 0.05 * camShake;
+  }
   if (fs && fs.stag > 0) {
     // getting hit rattles the view
     const k = fs.stag / 0.34;
@@ -2118,6 +2248,7 @@ function simulate(dt) {
   for (const s of skaters) {
     s.cool = Math.max(0, s.cool - dt);
     s.pokeCd = Math.max(0, s.pokeCd - dt);
+    s.hitCd = Math.max(0, (s.hitCd || 0) - dt);
   }
   for (const g of goalies) g.cool = Math.max(0, g.cool - dt);
 
@@ -2164,6 +2295,14 @@ function loop(now) {
     else simulate(dt);
   }
   frameDt = dt;
+  camShake = Math.max(0, camShake - dt * 2.6);
+  updateSpray(dt);
+  audio.update(dt, {
+    active: running && !paused && !modalOpen,
+    speed: me ? Math.hypot(me.vx, me.vz) * (me.box || (me.fs && 1) ? 0 : 1) : 0,
+    brake: me && me.braking ? 1 : 0,
+    crowd: clamp((crowd.cheer > 0 ? 1 : 0) + (game.mode === 'game' ? 0.25 : 0) + (puck.carrier && Math.abs(puck.x) > 22 ? 0.25 : 0), 0, 1),
+  });
   syncMeshes();
   if (debugCam) {
     camera.position.set(debugCam.x, debugCam.y, debugCam.z);
@@ -2262,7 +2401,7 @@ const INTRO_HTML = `
     <li><b>Hold Q</b> while you release a shot to lift it</li>
     <li><b>G</b> drop the gloves and fight a nearby opponent</li>
     <li>In a fight: <b>Left Click / Space</b> punch &nbsp; <b>Hold Right Click / Shift</b> block</li>
-    <li><b>Shift</b> sprint &nbsp; <b>Esc</b> pause</li>
+    <li><b>Shift</b> sprint &nbsp; <b>M</b> mute &nbsp; <b>Esc</b> pause</li>
   </ul>`;
 
 function init() {
@@ -2315,6 +2454,8 @@ window.hockey = {
     goalie: (i, d) => { goalies[i].drop = d; },
     swing: (kind) => { if (kind === 'shot') startSwing(me, 'shot', null, 1, 0); else startSwing(me, kind, null); },
     seek: (t) => { if (cut) cut.t = t; },
+    audio: () => audio.info(),
+    shake: () => +camShake.toFixed(2),
     sim: (sec) => { const n = Math.round(sec * 30); for (let i = 0; i < n; i++) simulate(1 / 30); },
     fight: (foeIdx = 0) => {
       const foes = skaters.filter((x) => x.team === 'away' && !x.box);
@@ -2332,6 +2473,16 @@ window.hockey = {
       return startFight(a, b);
     },
     ff: (sec) => { const n = Math.round(sec * 30); for (let i = 0; i < n && cut; i++) updateCutscene(1 / 30); },
+    collide: () => {
+      const a = skaters.find((x) => x.team === 'home' && !x.human && !x.box);
+      const b = skaters.find((x) => x.team === 'away' && !x.box);
+      a.x = -3; a.z = 0; a.vx = 9; a.vz = 0;
+      b.x = 3; b.z = 0; b.vx = -9; b.vz = 0;
+      a.hitCd = b.hitCd = 0; a.fs = b.fs = null;
+      game.phase = 'play';
+      return [a, b].map((x) => ({ x: +x.x.toFixed(1), vx: +x.vx.toFixed(1) }));
+    },
+    cdState: () => skaters.filter((x) => x.hitCd > 0).length,
     frozen: () => goalies.map((g) => +g.freeze.toFixed(2)),
   },
 };
